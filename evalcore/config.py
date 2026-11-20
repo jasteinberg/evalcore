@@ -456,8 +456,15 @@ def _inputs_beside(cfg: dict[str, Any], base: Path) -> None:
             task[key] = str((base / task[key]).resolve())
 
 
-def from_config(source: str | Path | Mapping[str, Any]) -> Experiment:
+def from_config(source: str | Path | Mapping[str, Any], *,
+                base: Path | None = None) -> Experiment:
     """An Experiment from a config file or dict (see the module docstring).
+
+    A file's relative inputs (a file task's path and corpus, .py plugins)
+    are found beside it.  A dict has no file, so its relative inputs are
+    found against `base` when given (a workspace passes its own
+    directory), else against the working directory.  `base` with a file
+    is refused: the file's directory is its base.
 
     The experiment carries the RESOLVED config in `.config`: the config as
     given, with every component spec (nested ones too) showing every
@@ -466,12 +473,15 @@ def from_config(source: str | Path | Mapping[str, Any]) -> Experiment:
     a run records what it ran even after a default changes in the code,
     and the file is itself a config that rebuilds the same job."""
     if isinstance(source, (str, Path)):
+        if base is not None:
+            raise ConfigError("base: a config file's inputs are found beside "
+                              "it; base is for a dict")
         base, cfg = Path(source).parent, json.loads(Path(source).read_text())
     else:
         # a JSON round trip: the config must be JSON anyway, and fresh
         # string objects keep `resolve`'s identity matching unambiguous
         try:
-            base, cfg = None, json.loads(json.dumps(dict(source)))
+            cfg = json.loads(json.dumps(dict(source)))
         except TypeError as exc:
             raise ConfigError(f"config: not JSON ({exc})") from exc
     if base is not None:
