@@ -2,7 +2,8 @@
                                      [--shard I/N | slurm | k8s/N]
 python -m evalcore merge config.json --shards N
 python -m evalcore summarize runs/sweep.jsonl
-python -m evalcore list [kind] [--plugin module_or_file.py ...]"""
+python -m evalcore list [kind] [--plugin module_or_file.py ...]
+python -m evalcore ws new|rebuild|install-configs|run ...   (see build.py)"""
 
 from __future__ import annotations
 
@@ -16,6 +17,10 @@ from .core.shards import check_shard, shard_from_env, shard_from_k8s
 
 
 def main(argv: list[str] | None = None) -> int:
+    given_argv = sys.argv[1:] if argv is None else argv
+    if given_argv[:1] == ["ws"]:        # experiment directories: build.py
+        from .build import main as ws_main
+        return ws_main(given_argv[1:])
     ap = argparse.ArgumentParser(prog="python -m evalcore")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run an experiment from a JSON config")
