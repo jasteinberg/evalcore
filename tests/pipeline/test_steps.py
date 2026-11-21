@@ -329,3 +329,42 @@ def test_a_config_from_an_upstream_output(tmp_path):
     assert [r.status for r in again] == ["done", "done", "done"]
     changed = run_steps(ws, store, {"a": pipeline(4)}, "run")
     assert [r.status for r in changed] == ["ran", "ran", "ran"]
+
+
+# ---- inputs from another config ----------------------------------------------
+
+def test_a_step_reads_other_configs_steps(tmp_path):
+    """A study-level config whose step reads each condition's output."""
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    a, b = Writes("gen", "A"), Writes("gen", "B")
+    both = Writes("panel", "P", inputs=("x/gen", "y/gen"))
+    rows = run_steps(ws, store, {"x": [a], "y": [b], "study": [both]}, "run")
+    assert [r.status for r in rows] == ["ran", "ran", "ran"]
+    assert (ws / "outputs" / "study" / "panel" / "value.txt").read_text() == "PAB"
+    b2 = Writes("gen", "B2")
+    both2 = Writes("panel", "P", inputs=("x/gen", "y/gen"))
+    rows = run_steps(ws, store, {"x": [a], "y": [b2], "study": [both2]}, "run")
+    assert [r.status for r in rows] == ["done", "ran", "ran"]
+
+
+def test_another_configs_step_must_come_earlier(tmp_path):
+    both = Writes("panel", "P", inputs=("x/gen",))
+    with pytest.raises(ConfigError, match="do not come before it"):
+        run_steps(tmp_path, Store(tmp_path), {"study": [both],
+                                               "x": [Writes("gen", "A")]},
+                  "dry-run")
+
+
+def test_cache_dir_is_relative_to_the_cache_root(tmp_path, monkeypatch):
+    """A workspace config's relative cache_dir lands under the store, so a
+    second experiment's run is served from the first one's cache.  (Run
+    from tmp_path: were the root ignored, "cache" would be the working
+    directory's.)"""
+    monkeypatch.chdir(tmp_path)
+    ws = workspace(tmp_path)
+    store = Store(tmp_path / "store")
+    c = resolve("a", cfg(options={"workers": 1, "cache_dir": "cache"}), ws).config
+    steps = ExperimentSteps(ws, c, cache_root=store.root).steps()
+    run_steps(ws, store, {"a": steps}, "run")
+    assert any((store.root / "cache").rglob("*.json"))
+    assert not (ws / "cache").exists()

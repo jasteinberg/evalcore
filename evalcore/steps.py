@@ -189,7 +189,12 @@ class PlanRow:
 def run_steps(exp_dir: Path, store: Store,
               pipelines: Mapping[str, Sequence[Step]], mode: str,
               force: frozenset[str] = frozenset()) -> list[PlanRow]:
-    """Plan, link or run every config's steps in order.
+    """Plan, link or run every config's steps in order, configs in the
+    order of `pipelines`.
+
+    A step's input "s" is step s of its own config; "c/s" is step s of
+    config c, which must come earlier (a study-level step reading every
+    config's run, e.g. a judge panel over three conditions).
 
     mode "dry-run"  report each step's key and whether it is done; no
                     step runs, nothing is written
@@ -209,23 +214,25 @@ def run_steps(exp_dir: Path, store: Store,
         raise ConfigError(f"force: no step named {unknown}")
     rows: list[PlanRow] = []
     record: dict[str, dict[str, dict[str, str]]] = {}
-    for config in sorted(pipelines):
-        done: dict[str, Done] = {}
-        seen: set[str] = set()
+    done: dict[str, Done] = {}          # "config/step" -> its output
+    seen: set[str] = set()              # "config/step" already listed
+    for config in pipelines:
         for step in pipelines[config]:
-            if step.name in seen:
+            me = f"{config}/{step.name}"
+            if me in seen:
                 raise ConfigError(f"{config}: step {step.name!r} twice")
-            late = [i for i in step.inputs if i not in seen]
+            path = {i: (i if "/" in i else f"{config}/{i}") for i in step.inputs}
+            late = [i for i in step.inputs if path[i] not in seen]
             if late:
                 raise ConfigError(f"{config}: step {step.name!r} reads "
                                   f"{late}, which do not come before it")
-            seen.add(step.name)
-            waiting = [i for i in step.inputs if i not in done]
+            seen.add(me)
+            waiting = [i for i in step.inputs if path[i] not in done]
             if waiting:
                 rows.append(PlanRow(config, step.name, step.kind, None,
                                     "waits", f"after {waiting}"))
                 continue
-            upstream = {i: done[i] for i in step.inputs}
+            upstream = {i: done[path[i]] for i in step.inputs}
             key = step.key(upstream)
             fin = store.finished(step.kind, key)
             entry = store.entry(step.kind, key)
@@ -246,7 +253,7 @@ def run_steps(exp_dir: Path, store: Store,
                 fin = store.finish(step.kind, key, step.output_hash(entry))
                 status = "ran"
             if fin is not None and status in ("done", "ran"):
-                done[step.name] = Done(entry, fin["output_hash"])
+                done[me] = Done(entry, fin["output_hash"])
                 if mode != "dry-run":
                     link(exp_dir / OUTPUTS / config / step.name, entry)
                     record.setdefault(config, {})[step.name] = {
@@ -293,7 +300,8 @@ class ExperimentSteps:
     (workspace.resolve), or a function of the upstream outputs returning
     one, for a config that reads an earlier step's output (its file
     task's path named from `upstream[name].path`).  `inputs` names those
-    earlier steps.  Relative inputs are found against `exp_dir`.
+    earlier steps.  Relative inputs are found against `exp_dir`, and a
+    relative cache_dir under `cache_root` (the store root, from ws run).
 
     Building an Experiment loads a local model's weights, so it is built
     once per job and reused: the run step's key builds it, the run step
@@ -304,6 +312,7 @@ class ExperimentSteps:
     inputs: Sequence[str] = ()
     run_name: str = "run"
     analyse_name: str = "analyse"
+    cache_root: Path | None = None
     _built: dict[str, Experiment] = field(default_factory=dict, init=False,
                                           repr=False)
 
@@ -327,7 +336,8 @@ class ExperimentSteps:
         k = digest(cfg)
         if k not in self._built:
             with tempfile.TemporaryDirectory() as tmp:
-                self._built[k] = build(self.exp_dir, cfg, Path(tmp) / SINK)
+                self._built[k] = build(self.exp_dir, cfg, Path(tmp) / SINK,
+                                       self.cache_root)
         return self._built[k]
 
 

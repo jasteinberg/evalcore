@@ -382,15 +382,14 @@ def _reexec(exp_dir: Path, store: Store, build: Mapping[str, Any],
 def run_experiment(exp_dir: Path, store: Store, mode: str,
                    force: frozenset[str] = frozenset()) -> str:
     """Inside the build: resolve and write the configs, then plan, link or
-    run each config as evalcore's two steps.  Returns the printed report.
-    (A consumer with its own steps calls workspace and steps.run_steps
-    from its own runner, after check_build and check_imports.)"""
-    from .steps import ExperimentSteps
-    from .workspace import resolve_experiment, write_resolved
+    run the experiment's steps (workspace.experiment_steps: config.py's
+    steps(), else each config as evalcore's run and analyse).  Returns
+    the printed report.  (A consumer with its own runner calls workspace
+    and steps.run_steps after check_build and check_imports.)"""
+    from .workspace import experiment_steps, resolve_experiment, write_resolved
     resolved = resolve_experiment(exp_dir)
     report = write_resolved(exp_dir, resolved)
-    pipelines = {r.name: ExperimentSteps(exp_dir, r.config).steps()
-                 for r in resolved}
+    pipelines = experiment_steps(exp_dir, resolved, cache_root=store.root)
     rows = run_steps(exp_dir, store, pipelines, mode, force)
     lines = [f"configs: {k} {v}" for k, v in report.items() if v]
     lines.append(format_plan(rows))

@@ -28,7 +28,16 @@ directory, and the index keeps the earlier hash.
 Input files are named relative to the workspace and recorded with their
 sha256, so a resolved config holds no machine path, its hash is the same
 on every machine, and `build(exp_dir, config, out)` refuses an input whose
-content changed.  An absolute input path is refused.
+content changed.  An absolute input path is refused, and so is an
+absolute options.cache_dir: a relative one is relative to the store when
+the runner builds the experiment (`build(..., cache_root=store root)`), so
+every experiment shares one response cache and no config names a machine
+path.
+
+`configs/config.py` may also define `steps(exp_dir, resolved) -> {name:
+[Step]}` (resolved: {name: resolved config}) for steps of its own, such as
+a judge panel over several configs' runs; without it each config is
+evalcore's run and analyse steps (`experiment_steps`).
 
 Resolving builds every component, as `python -m evalcore run --dry-run`
 does: an "hf" backend loads its weights.
@@ -56,7 +65,7 @@ import re
 import sys
 import types
 import typing
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -67,9 +76,10 @@ from .core.spec import digest
 from .pipeline import Experiment
 from .registry import ConfigError
 
-__all__ = ["REQUIRED", "Resolved", "build", "canonical_json", "current_configs",
-           "experiment_configs", "from_dict", "resolve", "resolve_experiment",
-           "to_dict", "write_resolved"]
+__all__ = ["REQUIRED", "Resolved", "build", "canonical_json",
+           "current_configs", "experiment_configs", "experiment_steps",
+           "from_dict", "resolve", "resolve_experiment", "to_dict",
+           "write_resolved"]
 
 RESOLVED = "resolved_configs"
 INDEX = "index.json"
@@ -211,10 +221,13 @@ def resolve(name: str, obj: Any, base: Path) -> Resolved:
                           f"config assigns")
     given = input_files(raw)
     absolute = sorted(loc for loc, p in given.items() if Path(p).is_absolute())
+    cache = raw.get("options", {}).get("cache_dir")
+    if isinstance(cache, str) and Path(cache).is_absolute():
+        absolute.append("options.cache_dir")
     if absolute:
         raise ConfigError(f"{name}: {absolute} absolute: name inputs relative "
-                          f"to the workspace, so the config holds no machine "
-                          f"path")
+                          f"to the workspace, and the cache relative to the "
+                          f"store, so the config holds no machine path")
     exp = build(base, raw, SINK)
     if exp.config is None:          # from_config always sets it
         raise AssertionError("from_config returned no resolved config")
@@ -229,14 +242,21 @@ def resolve(name: str, obj: Any, base: Path) -> Resolved:
     return Resolved(name, digest(cfg)[:HASH_LEN], cfg)
 
 
-def build(exp_dir: Path, config: Mapping[str, Any], out: str | Path
-          ) -> Experiment:
+def build(exp_dir: Path, config: Mapping[str, Any], out: str | Path,
+          cache_root: Path | None = None) -> Experiment:
     """The Experiment a resolved config describes, writing to `out`, with
     its inputs found in the workspace at `exp_dir` (and, when the config
-    records "inputs", refused unless each still has that sha256)."""
+    records "inputs", refused unless each still has that sha256), and a
+    relative options.cache_dir under `cache_root` when given."""
     if "out" in config:
         raise ConfigError("build: the config sets 'out'; pass it as out")
-    return from_config({**config, "out": str(out)}, base=exp_dir.resolve())
+    cfg = dict(config)
+    opts = dict(cfg.get("options", {}))
+    cache = opts.get("cache_dir")
+    if (cache_root is not None and isinstance(cache, str)
+            and not Path(cache).is_absolute()):
+        cfg["options"] = {**opts, "cache_dir": str(cache_root / cache)}
+    return from_config({**cfg, "out": str(out)}, base=exp_dir.resolve())
 
 
 def _purge(package: str) -> None:
@@ -245,10 +265,11 @@ def _purge(package: str) -> None:
         del sys.modules[m]
 
 
-def experiment_configs(exp_dir: Path) -> dict[str, Any]:
-    """{name: config object} of the experiment at `exp_dir`: its own
-    configs/config.py imported (never another workspace's copy, though all
-    are the package `configs`) and `configs()` called."""
+def _call(exp_dir: Path, fn: str, *args: Any, required: bool = True) -> Any:
+    """`fn(*args)` from the experiment's own configs/config.py (never
+    another workspace's copy, though all are the package `configs`), or
+    None when it is not defined and not required.  The package is purged
+    before and after, so the next workspace imports its own."""
     exp_dir = exp_dir.resolve()
     path = exp_dir / "configs" / "config.py"
     if not path.is_file():
@@ -259,18 +280,43 @@ def experiment_configs(exp_dir: Path) -> dict[str, Any]:
         mod = importlib.import_module("configs.config")
         if Path(str(mod.__file__)).resolve() != path:
             raise ConfigError(f"imported {mod.__file__}, not {path}")
-        if not hasattr(mod, "configs"):
-            raise ConfigError(f"{path}: defines no configs()")
-        objs = mod.configs()
+        if not hasattr(mod, fn):
+            if required:
+                raise ConfigError(f"{path}: defines no {fn}()")
+            return None
+        return getattr(mod, fn)(*args)
     finally:
         sys.path.remove(str(exp_dir))
         _purge("configs")
+
+
+def experiment_configs(exp_dir: Path) -> dict[str, Any]:
+    """{name: config object}: the experiment's configs()."""
+    path = exp_dir.resolve() / "configs" / "config.py"
+    objs = _call(exp_dir, "configs")
     if not isinstance(objs, Mapping):
         raise ConfigError(f"{path}: configs() must return {{name: config}}, "
                           f"got {type(objs).__name__}")
     if not objs:
         raise ConfigError(f"{path}: configs() returned nothing")
     return dict(objs)
+
+
+def experiment_steps(exp_dir: Path, resolved: Sequence[Resolved],
+                     cache_root: Path | None = None) -> dict[str, list[Any]]:
+    """{name: [steps]}: the experiment's own steps(exp_dir, {name: resolved
+    config}) when config.py defines it, else evalcore's run and analyse
+    steps for each config (cache_root: see build)."""
+    from .steps import ExperimentSteps  # steps imports this module
+    by_name = {r.name: r.config for r in resolved}
+    own = _call(exp_dir, "steps", exp_dir.resolve(), by_name, required=False)
+    if own is not None:
+        if not isinstance(own, Mapping):
+            raise ConfigError(f"{exp_dir}: steps() must return {{name: "
+                              f"[steps]}}, got {type(own).__name__}")
+        return {n: list(v) for n, v in own.items()}
+    return {n: ExperimentSteps(exp_dir, c, cache_root=cache_root).steps()
+            for n, c in by_name.items()}
 
 
 def resolve_experiment(exp_dir: Path) -> list[Resolved]:

@@ -392,3 +392,35 @@ def test_configs_must_return_a_mapping(tmp_path):
     (ws / "configs" / "config.py").write_text("def configs():\n    return [1]\n")
     with pytest.raises(ConfigError, match=r"must return \{name: config\}"):
         experiment_configs(ws)
+
+
+def test_an_absolute_cache_dir_is_refused(tmp_path):
+    cfg = plain(tmp_path, options={"cache_dir": str(tmp_path / "cache")})
+    with pytest.raises(ConfigError, match=r"\['options.cache_dir'\] absolute"):
+        resolve("a", cfg, tmp_path)
+
+
+STEPS_HOOK = '''
+from evalcore.steps import ExperimentSteps
+
+
+def configs():
+    return {"x": {"task": {"type": "file", "path": "tasks.jsonl"},
+                  "backend": {"type": "echo"}, "grid": {"model": ["echo"]}}}
+
+
+def steps(exp_dir, resolved):
+    run, _ = ExperimentSteps(exp_dir, resolved["x"]).steps()
+    return {"x": [run]}
+'''
+
+
+def test_config_py_steps_replace_the_default_pair(tmp_path):
+    from evalcore.workspace import experiment_steps
+    ws = workspace(tmp_path, "a", [0.0])
+    default = experiment_steps(ws, resolve_experiment(ws))
+    assert {n: [s.name for s in v] for n, v in default.items()} == {
+        "echo-0.0": ["run", "analyse"]}
+    (ws / "configs" / "config.py").write_text(STEPS_HOOK)
+    own = experiment_steps(ws, resolve_experiment(ws))
+    assert {n: [s.name for s in v] for n, v in own.items()} == {"x": ["run"]}
