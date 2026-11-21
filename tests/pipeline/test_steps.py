@@ -368,3 +368,50 @@ def test_cache_dir_is_relative_to_the_cache_root(tmp_path, monkeypatch):
     run_steps(ws, store, {"a": steps}, "run")
     assert any((store.root / "cache").rglob("*.json"))
     assert not (ws / "cache").exists()
+
+
+# ---- steps built in Python -----------------------------------------------------
+
+def test_python_experiments_key_is_the_digest_of_job_hashes(tmp_path):
+    from evalcore.steps import PythonExperiments
+    ws = workspace(tmp_path)
+    store = Store(tmp_path / "store")
+
+    def build(upstream):
+        return {n: from_config({**cfg(repeats=r), "out": str(tmp_path / "b" / n)},
+                               base=ws) for n, r in (("one", 1), ("two", 2))}
+
+    step = PythonExperiments("toy.panel", "panel", build)
+    expect = digest({n: e.job_hash() for n, e in build({}).items()})
+    rows = run_steps(ws, store, {"c": [step]}, "run")
+    assert rows[0].key == expect
+    entry = ws / "outputs" / "c" / "panel"
+    assert len((entry / "one.jsonl").read_text().splitlines()) == 4
+    assert len((entry / "two.jsonl").read_text().splitlines()) == 8
+    again = PythonExperiments("toy.panel", "panel", build)
+    assert run_steps(ws, store, {"c": [again]}, "run")[0].status == "done"
+
+
+def test_function_step_keys_on_its_config_and_inputs(tmp_path):
+    from evalcore.steps import FunctionStep
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    calls = []
+
+    def count(upstream, out):
+        calls.append(1)
+        text = (upstream["gen"].path / "value.txt").read_text()
+        (out / "n.txt").write_text(str(len(text)))
+
+    def pipeline(value, seed):
+        return [Writes("gen", value),
+                FunctionStep("toy.fn", "count", count, {"seed": seed},
+                             inputs=("gen",))]
+
+    run_steps(ws, store, {"c": pipeline("AB", 0)}, "run")
+    assert (ws / "outputs" / "c" / "count" / "n.txt").read_text() == "2"
+    run_steps(ws, store, {"c": pipeline("AB", 0)}, "run")
+    assert len(calls) == 1
+    run_steps(ws, store, {"c": pipeline("AB", 1)}, "run")     # config changed
+    run_steps(ws, store, {"c": pipeline("ABC", 1)}, "run")    # input changed
+    assert len(calls) == 3
+    assert (ws / "outputs" / "c" / "count" / "n.txt").read_text() == "3"

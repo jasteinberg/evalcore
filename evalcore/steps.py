@@ -56,8 +56,8 @@ from .core.spec import digest
 from .pipeline import Experiment, checkout
 from .registry import ConfigError
 
-__all__ = ["Done", "ExperimentSteps", "PlanRow", "Step", "StepIncomplete",
-           "Store", "run_steps"]
+__all__ = ["Done", "ExperimentSteps", "FunctionStep", "PlanRow",
+           "PythonExperiments", "Step", "StepIncomplete", "Store", "run_steps"]
 
 FINISHED = "FINISHED.json"
 KEY_LEN = 16
@@ -418,3 +418,91 @@ class _AnalyseStep:
         adir = out / f"{SINK}.analysis"
         files = sorted(adir.iterdir()) if adir.exists() else []
         return digest({f.name: _sha256(f) for f in files})
+
+
+# ---- steps built in Python -------------------------------------------------------
+
+BuildExperiments = Callable[[Mapping[str, Done]], Mapping[str, Experiment]]
+
+
+@dataclass
+class PythonExperiments:
+    """Named Experiments built in Python from the upstream outputs (a judge
+    panel: one Experiment per judge over answers read from earlier runs),
+    run into one entry as <name>.jsonl each.
+
+        key = digest({name: Experiment.job_hash()})
+
+    so it is what every one of them is, by the same definition as an
+    evalcore run step's key.  `build` may give any out: each Experiment is
+    pointed at the entry before it runs.  Building happens once per set of
+    upstream hashes, and the key is computed from that build."""
+
+    kind: str
+    name: str
+    build: BuildExperiments
+    inputs: Sequence[str] = ()
+    _built: dict[str, dict[str, Experiment]] = field(
+        default_factory=dict, init=False, repr=False)
+
+    def _experiments(self, upstream: Mapping[str, Done]) -> dict[str, Experiment]:
+        k = digest({i: d.output_hash for i, d in sorted(upstream.items())})
+        if k not in self._built:
+            exps = dict(self.build(upstream))
+            bad = [n for n in exps if not _NAME.match(n)]
+            if not exps or bad:
+                raise ConfigError(f"{self.name}: build gave {sorted(exps)}; "
+                                  f"names must be file-safe and not none")
+            self._built[k] = exps
+        return self._built[k]
+
+    def key(self, upstream: Mapping[str, Done]) -> str:
+        return digest({n: e.job_hash() for n, e in
+                       sorted(self._experiments(upstream).items())})
+
+    def run(self, out: Path, upstream: Mapping[str, Done]) -> None:
+        for n, exp in sorted(self._experiments(upstream).items()):
+            res = _point_at(exp, out / f"{n}.jsonl").run()
+            status = res.marker["status"] if res.marker else None
+            if status not in ("complete", "complete_with_errors"):
+                raise StepIncomplete(f"{self.name}: {n} ended {status!r} in "
+                                     f"{out}; run again to resume")
+
+    def output_hash(self, out: Path) -> str:
+        return digest({f.name: _sha256(f) for f in sorted(out.glob("*.jsonl"))
+                       if not f.name.endswith((".events.jsonl",
+                                               ".manifest.jsonl"))})
+
+
+StepFunction = Callable[[Mapping[str, Done], Path], None]
+
+
+@dataclass
+class FunctionStep:
+    """A Python function of the upstream outputs that writes files into its
+    entry (a cross-run analysis, a report).
+
+        key = digest({"config": config, "inputs": {input: output_hash}})
+
+    `config` states every value that changes the result (seeds, criteria,
+    thresholds) as JSON; the function's code is not in the key, like any
+    step's.  The output hash covers every file the function wrote."""
+
+    kind: str
+    name: str
+    fn: StepFunction
+    config: Mapping[str, Any]
+    inputs: Sequence[str] = ()
+
+    def key(self, upstream: Mapping[str, Done]) -> str:
+        return digest({"config": dict(self.config),
+                       "inputs": {i: d.output_hash
+                                  for i, d in sorted(upstream.items())}})
+
+    def run(self, out: Path, upstream: Mapping[str, Done]) -> None:
+        self.fn(upstream, out)
+
+    def output_hash(self, out: Path) -> str:
+        return digest({p.relative_to(out).as_posix(): _sha256(p)
+                       for p in sorted(out.rglob("*"))
+                       if p.is_file() and p.name != FINISHED})
