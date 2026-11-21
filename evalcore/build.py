@@ -5,6 +5,9 @@
     python -m evalcore ws rebuild <dir> --code NAME=REPO@REF ...
     python -m evalcore ws install-configs <dir> [--force]
     python -m evalcore ws run <dir> [--dry-run | --link] [--force STEP ...]
+    python -m evalcore ws export <dir> ... --to OUT [--with-cache]
+    python -m evalcore ws check-release OUT --code NAME=REPO@REF ... --work DIR
+                                        [--rerun STEP ...]     (export.py)
 
 Every command takes the store root from --store or $EVALCORE_STORE (no
 default: it decides where outputs live).
@@ -369,14 +372,21 @@ def check_imports(build: Mapping[str, Any], store: Store,
 
 
 def _reexec(exp_dir: Path, store: Store, build: Mapping[str, Any],
-            argv: Sequence[str]) -> int:
+            flags: Sequence[str]) -> int:
+    """`ws run` again in a fresh process with the build's worktrees first
+    on PYTHONPATH.  It runs in the experiment directory with absolute
+    paths: `python -m` puts the working directory ahead of PYTHONPATH, so
+    run from inside a checkout of evalcore it would import that checkout
+    (check_imports would then refuse)."""
     roots = [str(_import_root(store.root / c["worktree"]))
              for _, c in sorted(build["code"].items())]
     env = {**_git_env(), IN_BUILD_ENV: build["build_hash"],
            "PYTHONPATH": os.pathsep.join(
                [*roots, *filter(None, [os.environ.get("PYTHONPATH")])])}
+    argv = ["run", str(exp_dir.resolve()), *flags, "--store", str(store.root)]
     return subprocess.run([sys.executable, "-m", "evalcore", "ws", *argv],
-                          env=env, check=False).returncode
+                          env=env, cwd=exp_dir.resolve(),
+                          check=False).returncode
 
 
 def run_experiment(exp_dir: Path, store: Store, mode: str,
@@ -426,8 +436,14 @@ def main(argv: Sequence[str]) -> int:
     r.add_argument("--force", action="append", default=[], metavar="STEP")
     for p in (n, b, i, r):
         p.add_argument("--store", help=f"store root (else ${STORE_ENV})")
+    from . import export as ex  # export imports this module
+    ex.add_commands(sub)
     a = ap.parse_args(list(argv))
+    if a.cmd == "check-release":      # its store is the export's copy
+        return ex.run_command(a, None)
     store = _store(a.store)
+    if a.cmd == "export":
+        return ex.run_command(a, store)
     if a.cmd == "new":
         build = new_experiment(a.dir, [CodeSpec(c) for c in a.code],
                                a.template, store, a.from_dir)
@@ -443,7 +459,11 @@ def main(argv: Sequence[str]) -> int:
     else:
         build = check_build(a.dir, store)
         if os.environ.get(IN_BUILD_ENV) != build["build_hash"]:
-            return _reexec(a.dir, store, build, list(argv))
+            flags = (["--dry-run"] if a.dry_run else ["--link"] if a.link
+                     else [])
+            for st in a.force:
+                flags += ["--force", st]
+            return _reexec(a.dir, store, build, flags)
         check_imports(build, store)
         mode = "dry-run" if a.dry_run else "link" if a.link else "run"
         print(run_experiment(a.dir, store, mode, frozenset(a.force)))

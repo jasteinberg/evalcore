@@ -1,0 +1,110 @@
+"""Export and the release check (export.py), on throwaway repos.
+
+One experiment (the echo template over a 3-item task file) is built, run
+and exported.  The release check must pass on the export as written, and
+fail by name when the code given is another commit or a resolved config
+was edited.  Expected values: file lists by hand, sha256 and output hashes
+recorded before the export."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from support.gitrepos import commit, evalcore_repo, ws
+
+from evalcore.build import CodeSpec
+from evalcore.export import EXPORT_JSON, _leaks, check_release, export
+from evalcore.registry import ConfigError
+from evalcore.steps import Store
+
+
+@pytest.fixture
+def ran(tmp_path):
+    repo = evalcore_repo(tmp_path)
+    store, exp = tmp_path / "store", tmp_path / "evals" / "e"
+    assert ws("new", str(exp), "--code", f"evalcore={repo}@HEAD", "--template",
+              "evalcore", store=store, cwd=tmp_path).returncode == 0
+    (exp / "tasks.jsonl").write_text("\n".join(
+        json.dumps({"id": f"t{i}", "prompt": f"say {i}", "gold": i,
+                    "grader": "numeric"}) for i in range(3)))
+    p = ws("run", str(exp), store=store, cwd=tmp_path)
+    assert p.returncode == 0, p.stderr
+    return repo, Store(store.resolve()), exp
+
+
+def test_export_holds_the_text_inputs_and_outputs(ran, tmp_path):
+    _, store, exp = ran
+    rec = export([exp], tmp_path / "out", store)
+    out = tmp_path / "out" / "experiments" / "e"
+    assert sorted(p.name for p in out.iterdir()) == [
+        ".gitignore", "build.json", "configs", "resolved_configs",
+        "steps.json", "tasks.jsonl"]
+    assert rec["experiments"]["e"]["inputs"] == ["tasks.jsonl"]
+    steps = json.loads((exp / "steps.json").read_text())
+    for name, s in steps["echo"].items():
+        entry = tmp_path / "out" / "store" / "steps" / store.entry(
+            s["kind"], s["key"]).name
+        fin = json.loads((entry / "FINISHED.json").read_text())
+        assert rec["experiments"]["e"]["steps"]["echo"][name]["output_hash"] \
+            == fin["output_hash"]
+    # the analyse entry's links into the run entry still resolve
+    an = tmp_path / "out" / "store" / "steps" / store.entry(
+        "evalcore.analyse", steps["echo"]["analyse"]["key"]).name
+    assert (an / "rows.jsonl").is_symlink() and (an / "rows.jsonl").exists()
+
+
+def test_export_leaves_no_machine_path(ran, tmp_path):
+    _, store, exp = ran
+    rec = export([exp], tmp_path / "out", store)
+    assert _leaks(tmp_path / "out") == []
+    assert rec["rewritten"]                # sidecars did hold paths
+    text = (tmp_path / "out" / "store").rglob("rows.jsonl.config.json")
+    assert any("${EVALCORE_STORE}" in p.read_text() for p in text)
+
+
+def test_export_refuses_a_path_left_in_an_output(ran, tmp_path):
+    _, store, exp = ran
+    steps = json.loads((exp / "steps.json").read_text())
+    run_entry = store.entry("evalcore.run", steps["echo"]["run"]["key"])
+    (run_entry / "notes.txt").write_text(f"made in {Path.home()}/x\n")
+    with pytest.raises(ConfigError, match=r"machine paths .*notes\.txt"):
+        export([exp], tmp_path / "out", store)
+    assert not (tmp_path / "out" / EXPORT_JSON).exists()
+
+
+def test_export_with_cache_copies_each_rows_response(ran, tmp_path):
+    _, store, exp = ran
+    rec = export([exp], tmp_path / "out", store, with_cache=True)
+    # the echo template sets no cache_dir, so there is nothing to copy
+    assert rec["cache_entries"] == 0
+
+
+def test_release_check_passes_on_the_export(ran, tmp_path):
+    repo, store, exp = ran
+    export([exp], tmp_path / "out", store)
+    problems = check_release(tmp_path / "out", [CodeSpec(f"evalcore={repo}@HEAD")],
+                             tmp_path / "work", rerun=["analyse"])
+    assert problems == []
+
+
+def test_release_check_refuses_another_commit(ran, tmp_path):
+    repo, store, exp = ran
+    export([exp], tmp_path / "out", store)
+    commit(repo, {"evalcore/extra.py": "X = 1\n"})
+    problems = check_release(tmp_path / "out", [CodeSpec(f"evalcore={repo}@HEAD")],
+                             tmp_path / "work")
+    assert len(problems) == 1 and "the export pins" in problems[0]
+
+
+def test_release_check_fails_on_an_edited_config(ran, tmp_path):
+    repo, store, exp = ran
+    export([exp], tmp_path / "out", store)
+    cfg = next((tmp_path / "out" / "experiments" / "e" / "configs"
+                ).glob("config.py"))
+    cfg.write_text(cfg.read_text().replace('"workers": 1', '"workers": 1, '
+                                           '"limit": 2'))
+    problems = check_release(tmp_path / "out", [CodeSpec(f"evalcore={repo}@HEAD")],
+                             tmp_path / "work")
+    assert problems and all("echo/" in p or "dry run" in p for p in problems)
