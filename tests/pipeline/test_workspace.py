@@ -20,6 +20,7 @@ from evalcore import from_config
 from evalcore.registry import ConfigError
 from evalcore.workspace import (
     REQUIRED,
+    build,
     canonical_json,
     current_configs,
     experiment_configs,
@@ -98,83 +99,115 @@ def test_from_dict_refuses_by_name(data, msg):
 
 # ---- resolve -----------------------------------------------------------------
 
-def tasks_file(d: Path, n: int = 3) -> Path:
-    p = d / "tasks.jsonl"
+def tasks_file(d: Path, n: int = 3, name: str = "tasks.jsonl") -> Path:
+    p = d / name
     p.write_text("\n".join(json.dumps({"id": f"t{i}", "prompt": f"say {i}",
                                        "gold": i, "grader": "numeric"})
                            for i in range(n)))
     return p
 
 
-def plain(tmp_path: Path, **over) -> dict:
-    c = {"task": {"type": "file", "path": str(tasks_file(tmp_path))},
+def plain(ws: Path, **over) -> dict:
+    """A config with a file task named relative to workspace `ws`."""
+    if not (ws / "tasks.jsonl").exists():
+        tasks_file(ws)
+    c = {"task": {"type": "file", "path": "tasks.jsonl"},
          "backend": {"type": "echo"}, "grid": {"model": ["echo"]},
          "metric": "correct", "options": {"workers": 1}}
     c.update(over)
     return c
 
 
-def test_resolved_config_is_the_json_routes_resolved_config(tmp_path):
+def sha256(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def test_resolved_config_is_the_json_routes_with_paths_as_given(tmp_path):
     """Both routes give one config: the JSON route's resolved config, with
-    only "out" differing."""
-    r = resolve("a", plain(tmp_path))
-    json_route = from_config({**plain(tmp_path), "out": "elsewhere.jsonl"})
+    no "out" and the task path as given (relative to the workspace)."""
+    r = resolve("a", plain(tmp_path), tmp_path)
+    json_route = from_config({**plain(tmp_path), "out": "elsewhere.jsonl"},
+                             base=tmp_path)
     expect = {k: v for k, v in json_route.config.items() if k != "out"}
-    assert {k: v for k, v in r.config.items() if k != "out"} == expect
-    assert r.config["out"] == f"outputs/a-{r.hash}/rows.jsonl"
+    expect["task"] = {**expect["task"], "path": "tasks.jsonl"}
+    assert r.config == expect
+    assert "out" not in r.config
 
 
-def test_hash_is_blake2b_of_canonical_json_without_out(tmp_path):
-    r = resolve("a", plain(tmp_path))
-    body = {k: v for k, v in r.config.items() if k != "out"}
-    text = json.dumps(body, sort_keys=True, separators=(",", ":"))
+def test_inputs_record_the_sha256_of_each_file_read(tmp_path):
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text('{"id": "d1", "text": "x"}\n')
+    r = resolve("a", plain(tmp_path, task={"type": "file", "path": "tasks.jsonl",
+                                           "corpus": "corpus.jsonl"}), tmp_path)
+    assert r.config["inputs"] == {"task.path": sha256(tmp_path / "tasks.jsonl"),
+                                  "task.corpus": sha256(corpus)}
+
+
+def test_hash_is_blake2b_of_canonical_json(tmp_path):
+    r = resolve("a", plain(tmp_path), tmp_path)
+    text = json.dumps(r.config, sort_keys=True, separators=(",", ":"))
     assert r.hash == hashlib.blake2b(text.encode(), digest_size=16).hexdigest()[:8]
 
 
+def test_hash_is_the_same_wherever_the_workspace_is(tmp_path):
+    """No machine path enters: two workspaces in different directories,
+    holding the same file, give the same hash."""
+    a, b = tmp_path / "here", tmp_path / "there" / "deeper"
+    a.mkdir()
+    b.mkdir(parents=True)
+    assert (resolve("x", plain(a), a).hash == resolve("x", plain(b), b).hash)
+
+
+def test_hash_follows_the_input_content(tmp_path):
+    before = resolve("a", plain(tmp_path), tmp_path).hash
+    tasks_file(tmp_path, n=4)                       # same name, new content
+    assert resolve("a", plain(tmp_path), tmp_path).hash != before
+
+
 def test_hash_depends_on_content_not_name_or_key_order(tmp_path):
-    a = resolve("a", plain(tmp_path))
-    b = resolve("b", dict(reversed(list(plain(tmp_path).items()))))
-    c = resolve("a", plain(tmp_path, repeats=2))
+    a = resolve("a", plain(tmp_path), tmp_path)
+    b = resolve("b", dict(reversed(list(plain(tmp_path).items()))), tmp_path)
+    c = resolve("a", plain(tmp_path, repeats=2), tmp_path)
     assert a.hash == b.hash
     assert a.hash != c.hash
 
 
 def test_a_default_written_out_is_the_same_config(tmp_path):
     """repeats 1 is the default: giving it explicitly is the same run."""
-    assert (resolve("a", plain(tmp_path)).hash
-            == resolve("a", plain(tmp_path, repeats=1)).hash)
+    assert (resolve("a", plain(tmp_path), tmp_path).hash
+            == resolve("a", plain(tmp_path, repeats=1), tmp_path).hash)
 
 
 def test_int_and_float_are_different_configs(tmp_path):
     """1 == 1.0 in Python, but not in the canonical JSON or the hash."""
-    a = resolve("a", plain(tmp_path, backend={"type": "echo", "latency": 0}))
-    b = resolve("a", plain(tmp_path, backend={"type": "echo", "latency": 0.0}))
+    a = resolve("a", plain(tmp_path, backend={"type": "echo", "latency": 0}),
+                tmp_path)
+    b = resolve("a", plain(tmp_path, backend={"type": "echo", "latency": 0.0}),
+                tmp_path)
     assert a.hash != b.hash
 
 
 @pytest.mark.parametrize("name", ["", "-a", "a/b", "a b", "../a"])
 def test_names_must_be_file_safe(tmp_path, name):
     with pytest.raises(ConfigError, match="file-safe"):
-        resolve(name, plain(tmp_path))
+        resolve(name, plain(tmp_path), tmp_path)
 
 
-def test_out_is_the_workspaces_to_assign(tmp_path):
+def test_out_is_not_the_configs_to_set(tmp_path):
     with pytest.raises(ConfigError, match="sets 'out'"):
-        resolve("a", plain(tmp_path, out="x.jsonl"))
+        resolve("a", plain(tmp_path, out="x.jsonl"), tmp_path)
+
+
+def test_an_absolute_input_path_is_refused(tmp_path):
+    cfg = plain(tmp_path, task={"type": "file",
+                                "path": str(tmp_path / "tasks.jsonl")})
+    with pytest.raises(ConfigError, match=r"\['task.path'\] absolute"):
+        resolve("a", cfg, tmp_path)
 
 
 def test_from_config_checks_a_resolved_object(tmp_path):
     with pytest.raises(ConfigError, match=r"options: unknown key\(s\) \['worker'\]"):
-        resolve("a", plain(tmp_path, options={"worker": 1}))
-
-
-def test_relative_inputs_are_found_against_base(tmp_path):
-    d = tmp_path / "ws"
-    d.mkdir()
-    tasks_file(d)
-    r = resolve("a", plain(tmp_path, task={"type": "file", "path": "tasks.jsonl"}),
-                base=d)
-    assert r.config["task"]["path"] == str((d / "tasks.jsonl").resolve())
+        resolve("a", plain(tmp_path, options={"worker": 1}), tmp_path)
 
 
 def test_base_with_a_file_is_refused(tmp_path):
@@ -184,13 +217,48 @@ def test_base_with_a_file_is_refused(tmp_path):
         from_config(p, base=tmp_path)
 
 
+# ---- inputs: from_config refuses a changed file ------------------------------
+
+def test_build_rebuilds_the_resolved_config(tmp_path):
+    r = resolve("a", plain(tmp_path), tmp_path)
+    exp = build(tmp_path, r.config, tmp_path / "o" / "rows.jsonl")
+    assert exp.config["inputs"] == r.config["inputs"]
+    assert exp.config["task"]["path"] == str((tmp_path / "tasks.jsonl").resolve())
+
+
+def test_an_input_changed_after_resolving_is_refused(tmp_path):
+    r = resolve("a", plain(tmp_path), tmp_path)
+    tasks_file(tmp_path, n=5)
+    with pytest.raises(ConfigError, match=r"inputs: task\.path has sha256 .* "
+                                          "the file changed"):
+        build(tmp_path, r.config, "rows.jsonl")
+
+
+def test_inputs_must_name_exactly_the_files_read(tmp_path):
+    r = resolve("a", plain(tmp_path), tmp_path)
+    cfg = {**r.config, "inputs": {**r.config["inputs"], "task.corpus": "0" * 64}}
+    with pytest.raises(ConfigError, match=r"lists \['task.corpus', 'task.path'\]"):
+        build(tmp_path, cfg, "rows.jsonl")
+
+
+def test_json_route_records_inputs_and_is_a_fixed_point(tmp_path):
+    """The resolved config written beside a sink still rebuilds itself."""
+    first = from_config({**plain(tmp_path), "out": "r.jsonl"}, base=tmp_path)
+    assert first.config["inputs"] == {"task.path": sha256(tmp_path / "tasks.jsonl")}
+    assert from_config(first.config).config == first.config
+
+
+def test_build_refuses_out_in_the_config(tmp_path):
+    with pytest.raises(ConfigError, match="pass it as out"):
+        build(tmp_path, {"out": "x"}, "y")
+
+
 # ---- write_resolved and the index ------------------------------------------
 
 def test_index_records_new_unchanged_changed_dropped(tmp_path):
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    a1, b1 = resolve("a", plain(tmp_path)), resolve("b", plain(tmp_path))
-    a2 = resolve("a", plain(tmp_path, repeats=3))
+    ws = tmp_path
+    a1, b1 = resolve("a", plain(ws), ws), resolve("b", plain(ws), ws)
+    a2 = resolve("a", plain(ws, repeats=3), ws)
     assert a1.hash != a2.hash
 
     assert write_resolved(ws, [a1, b1]) == {
@@ -212,23 +280,20 @@ def test_index_records_new_unchanged_changed_dropped(tmp_path):
 
 
 def test_written_file_is_the_canonical_json_and_rebuilds(tmp_path):
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    r = resolve("a", plain(tmp_path))
+    ws = tmp_path
+    r = resolve("a", plain(ws), ws)
     write_resolved(ws, [r])
     f = current_configs(ws)["a"]
     text = f.read_text()
     assert text == json.dumps(r.config, indent=2, sort_keys=True) + "\n"
     assert canonical_json(r.config) == text
-    # the file is itself a config: it rebuilds the same resolved config
-    again = from_config(f)
-    assert again.config == r.config
+    assert "/" not in json.loads(text)["task"]["path"]     # as given
+    build(ws, json.loads(text), "rows.jsonl")              # and it rebuilds
 
 
 def test_hand_edited_resolved_config_is_refused(tmp_path):
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    r = resolve("a", plain(tmp_path))
+    ws = tmp_path
+    r = resolve("a", plain(ws), ws)
     write_resolved(ws, [r])
     f = current_configs(ws)["a"]
     f.write_text(f.read_text().replace('"repeats": 1', '"repeats": 2'))
@@ -237,17 +302,14 @@ def test_hand_edited_resolved_config_is_refused(tmp_path):
 
 
 def test_a_name_twice_is_refused(tmp_path):
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    r = resolve("a", plain(tmp_path))
+    r = resolve("a", plain(tmp_path), tmp_path)
     with pytest.raises(ConfigError, match="given twice"):
-        write_resolved(ws, [r, r])
+        write_resolved(tmp_path, [r, r])
 
 
 def test_current_configs_by_pattern(tmp_path):
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    write_resolved(ws, [resolve(n, plain(tmp_path)) for n in ("x1", "x2", "y")])
+    ws = tmp_path
+    write_resolved(ws, [resolve(n, plain(ws), ws) for n in ("x1", "x2", "y")])
     assert sorted(current_configs(ws, "x*")) == ["x1", "x2"]
 
 
@@ -315,8 +377,9 @@ def test_resolve_experiment_finds_inputs_in_the_workspace(tmp_path):
     assert [r.name for r in rs] == ["echo-0.25", "echo-0.5"]
     assert [r.config["backend"] for r in rs] == [
         {"type": "echo", "latency": 0.25}, {"type": "echo", "latency": 0.5}]
-    assert {r.config["task"]["path"] for r in rs} == {
-        str((ws / "tasks.jsonl").resolve())}
+    assert {r.config["task"]["path"] for r in rs} == {"tasks.jsonl"}
+    assert {r.config["inputs"]["task.path"] for r in rs} == {
+        sha256(ws / "tasks.jsonl")}
 
 
 def test_a_workspace_without_config_py_is_refused(tmp_path):

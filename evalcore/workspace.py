@@ -14,15 +14,21 @@ An experiment's `configs/config.py` defines `configs()`, returning
 {name: config object}.  A config object is a dataclass (or a plain dict)
 that `to_dict` turns into a `from_config` dict without "out".  Resolving
 builds the Experiment through `from_config`, the one authority on what a
-config may say, and takes its resolved config (every default written out).
-The workspace, not the config, decides where the run writes:
+config may say, and takes its resolved config (every default written out,
+and "inputs", the sha256 of every file it reads):
 
-    hash  = digest(resolved config without "out")[:8]
-    out   = outputs/<name>-<hash>/rows.jsonl     (relative to the workspace)
+    hash = digest(resolved config)[:8]
 
-so the hash names what the run is, and the same resolved config is the same
-directory.  Writing twice changes nothing.  An edited config gets a new
+The resolved config has no "out": where a run writes is decided by
+whoever runs it (the step runner puts it in the store under the step key,
+see steps.py), so the same resolved config is the same directory however
+it is run.  Writing twice changes nothing.  An edited config gets a new
 directory, and the index keeps the earlier hash.
+
+Input files are named relative to the workspace and recorded with their
+sha256, so a resolved config holds no machine path, its hash is the same
+on every machine, and `build(exp_dir, config, out)` refuses an input whose
+content changed.  An absolute input path is refused.
 
 Resolving builds every component, as `python -m evalcore run --dry-run`
 does: an "hf" backend loads its weights.
@@ -55,19 +61,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import from_config
+from .config import from_config, input_files
 from .core.records import write_atomic
 from .core.spec import digest
+from .pipeline import Experiment
 from .registry import ConfigError
 
-__all__ = ["REQUIRED", "Resolved", "canonical_json", "current_configs",
+__all__ = ["REQUIRED", "Resolved", "build", "canonical_json", "current_configs",
            "experiment_configs", "from_dict", "resolve", "resolve_experiment",
            "to_dict", "write_resolved"]
 
 RESOLVED = "resolved_configs"
 INDEX = "index.json"
 CONFIG_JSON = "config.json"
-OUTPUTS = "outputs"
 SINK = "rows.jsonl"
 HASH_LEN = 8
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -173,8 +179,7 @@ def from_dict(cls: type, data: Any, where: str = "") -> Any:
 
 @dataclass(frozen=True)
 class Resolved:
-    """One resolved config: its name, content hash and content (with the
-    "out" the workspace assigned)."""
+    """One resolved config: its name, content hash and content (no "out")."""
     name: str
     hash: str
     config: dict[str, Any]
@@ -191,16 +196,10 @@ def canonical_json(config: Mapping[str, Any]) -> str:
                       ensure_ascii=False, allow_nan=False) + "\n"
 
 
-def resolve(name: str, obj: Any, base: Path | None = None) -> Resolved:
-    """Config object `obj`, built through `from_config` and returned as the
-    resolved config the run records.
-
-        hash = digest(resolved config without "out")[:HASH_LEN]
-        out  = "outputs/<name>-<hash>/rows.jsonl"
-
-    The config must not set "out": where a run writes is the workspace's
-    decision, made from what the run is.  Relative inputs (a file task's
-    path, .py plugins) are found against `base`."""
+def resolve(name: str, obj: Any, base: Path) -> Resolved:
+    """Config object `obj`, built through `from_config` with its inputs
+    found against `base` (the workspace), and returned as the resolved
+    config without "out", its input paths as given (relative to `base`)."""
     if not isinstance(name, str) or not NAME.match(name):
         raise ConfigError(f"name {name!r} is not a file-safe name")
     raw = to_dict(obj, name)
@@ -208,16 +207,36 @@ def resolve(name: str, obj: Any, base: Path | None = None) -> Resolved:
         raise ConfigError(f"{name}: a config is a table, got "
                           f"{type(raw).__name__}")
     if "out" in raw:
-        raise ConfigError(f"{name}: sets 'out', which the workspace assigns "
-                          f"(outputs/<name>-<hash>/{SINK})")
-    # the placeholder only fills from_config's required key; it is dropped
-    # before hashing and replaced by the real out
-    exp = from_config({**raw, "out": SINK}, base=base)
+        raise ConfigError(f"{name}: sets 'out', which whoever runs the "
+                          f"config assigns")
+    given = input_files(raw)
+    absolute = sorted(loc for loc, p in given.items() if Path(p).is_absolute())
+    if absolute:
+        raise ConfigError(f"{name}: {absolute} absolute: name inputs relative "
+                          f"to the workspace, so the config holds no machine "
+                          f"path")
+    exp = build(base, raw, SINK)
     if exp.config is None:          # from_config always sets it
         raise AssertionError("from_config returned no resolved config")
     cfg = {k: v for k, v in exp.config.items() if k != "out"}
-    h = digest(cfg)[:HASH_LEN]
-    return Resolved(name, h, {**cfg, "out": f"{OUTPUTS}/{name}-{h}/{SINK}"})
+    # from_config made the paths absolute to find them; record them as given
+    task = cfg["task"]
+    for key in ("path", "corpus"):
+        if f"task.{key}" in given:
+            task[key] = given[f"task.{key}"]
+    if "plugins" in cfg:
+        cfg["plugins"] = list(raw["plugins"])
+    return Resolved(name, digest(cfg)[:HASH_LEN], cfg)
+
+
+def build(exp_dir: Path, config: Mapping[str, Any], out: str | Path
+          ) -> Experiment:
+    """The Experiment a resolved config describes, writing to `out`, with
+    its inputs found in the workspace at `exp_dir` (and, when the config
+    records "inputs", refused unless each still has that sha256)."""
+    if "out" in config:
+        raise ConfigError("build: the config sets 'out'; pass it as out")
+    return from_config({**config, "out": str(out)}, base=exp_dir.resolve())
 
 
 def _purge(package: str) -> None:
@@ -258,7 +277,7 @@ def resolve_experiment(exp_dir: Path) -> list[Resolved]:
     """Every config of the experiment at `exp_dir`, resolved, in name
     order.  Relative inputs are found against the workspace directory."""
     objs = experiment_configs(exp_dir)
-    return [resolve(n, objs[n], base=exp_dir.resolve()) for n in sorted(objs)]
+    return [resolve(n, objs[n], exp_dir.resolve()) for n in sorted(objs)]
 
 
 def _read_index(root: Path) -> dict[str, dict[str, Any]]:

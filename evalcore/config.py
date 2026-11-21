@@ -59,6 +59,13 @@ Top-level keys:
                                  registered stage
   plugins                        modules or .py files to import first, so
                                  their @register factories exist
+  inputs                         {location: sha256} of every file the
+                                 config reads ("task.path", "task.corpus",
+                                 "plugins[i]").  The resolved config always
+                                 records it; a config that gives it is
+                                 refused unless every file still has that
+                                 content, so an input edited under the same
+                                 name cannot pass for the old one
 
 Your own components register under a name and are then used like the
 built-ins (see registry.py).  A retriever backend needs a score: give
@@ -67,6 +74,7 @@ built-ins (see registry.py).  A retriever backend needs a score: give
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -117,7 +125,8 @@ from .tasks.search_qa import search_qa
 __all__ = ["ConfigError", "TaskSpec", "from_config"]
 
 _TOP = {"out", "task", "backend", "grid", "tags", "repeats", "score", "metric",
-        "analyses", "options", "stages", "agent", "search", "plugins"}
+        "analyses", "options", "stages", "agent", "search", "plugins",
+        "inputs"}
 
 
 def _check(section: Mapping[str, Any], allowed: set[str], where: str,
@@ -456,6 +465,47 @@ def _inputs_beside(cfg: dict[str, Any], base: Path) -> None:
             task[key] = str((base / task[key]).resolve())
 
 
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def input_files(cfg: Mapping[str, Any]) -> dict[str, str]:
+    """{location: path as the config gives it} of every file a config
+    reads: a file task's path and corpus, and each .py plugin."""
+    out: dict[str, str] = {}
+    task = cfg.get("task")
+    if isinstance(task, Mapping) and task.get("type") == "file":
+        for key in ("path", "corpus"):
+            if isinstance(task.get(key), str):
+                out[f"task.{key}"] = task[key]
+    for i, n in enumerate(cfg.get("plugins", [])):
+        if isinstance(n, str) and n.endswith(".py"):
+            out[f"plugins[{i}]"] = n
+    return out
+
+
+def _input_digests(resolved: Mapping[str, Any]) -> dict[str, str]:
+    """{location: sha256} of the files the resolved config reads.  Its
+    task paths are already absolute when the config had a base, and its
+    plugin paths always are; a relative one is relative to the working
+    directory, where the build read it."""
+    return {loc: _sha256(Path(path)) for loc, path in
+            sorted(input_files(resolved).items())}
+
+
+def _check_inputs(given: Any, found: Mapping[str, str]) -> None:
+    if not isinstance(given, Mapping):
+        raise ConfigError(f"inputs: expected {{location: sha256}}, got {given!r}")
+    if set(given) != set(found):
+        raise ConfigError(f"inputs: lists {sorted(given)}, but the config "
+                          f"reads {sorted(found)}")
+    for loc in sorted(found):
+        if given[loc] != found[loc]:
+            raise ConfigError(f"inputs: {loc} has sha256 {found[loc][:12]}..., "
+                              f"not the {str(given[loc])[:12]}... the config "
+                              f"records: the file changed")
+
+
 def from_config(source: str | Path | Mapping[str, Any], *,
                 base: Path | None = None) -> Experiment:
     """An Experiment from a config file or dict (see the module docstring).
@@ -496,6 +546,10 @@ def from_config(source: str | Path | Mapping[str, Any], *,
         resolved["plugins"] = [
             str(((base / n) if base is not None else Path(n)).resolve())
             if n.endswith(".py") else n for n in cfg["plugins"]]
+    found = _input_digests(resolved)
+    if "inputs" in cfg:
+        _check_inputs(cfg["inputs"], found)
+    resolved["inputs"] = found
     resolved["repeats"] = exp.repeats
     resolved["tags"] = dict(cfg.get("tags", {}))
     resolved["options"] = asdict(exp.options)
