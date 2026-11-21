@@ -91,7 +91,10 @@ class Step(Protocol):
     key          what the output is, from the step's config and its
                  inputs' output hashes; never from a file path
     run          write the output into `out` (the store entry), resuming
-                 what is there; raise StepIncomplete if it is not finished
+                 what is there; raise StepIncomplete if it is not finished.
+                 It may return a note on a finished but imperfect output
+                 ("2 error rows"): FINISHED.json keeps it and every later
+                 plan shows it, so a done step's errors stay visible
     output_hash  the content hash of what downstream steps read"""
 
     @property
@@ -105,7 +108,7 @@ class Step(Protocol):
 
     def key(self, upstream: Mapping[str, Done]) -> str: ...
 
-    def run(self, out: Path, upstream: Mapping[str, Done]) -> None: ...
+    def run(self, out: Path, upstream: Mapping[str, Done]) -> str | None: ...
 
     def output_hash(self, out: Path) -> str: ...
 
@@ -137,10 +140,11 @@ class Store:
                               f"not {kind} {key}")
         return rec
 
-    def finish(self, kind: str, key: str, output_hash: str) -> dict[str, Any]:
+    def finish(self, kind: str, key: str, output_hash: str,
+               note: str | None = None) -> dict[str, Any]:
         """Write FINISHED.json, last, into the entry."""
         rec = {"kind": kind, "key": key, "output_hash": output_hash,
-               "finished_at": utc_now(), "code": checkout()}
+               "finished_at": utc_now(), "code": checkout(), "note": note}
         text = json.dumps(rec, indent=2, sort_keys=True) + "\n"
         write_atomic(self.entry(kind, key) / FINISHED,
                      lambda tmp: tmp.write_text(text))
@@ -238,6 +242,8 @@ def run_steps(exp_dir: Path, store: Store,
             entry = store.entry(step.kind, key)
             if fin is not None and step.name not in force:
                 status, reason = "done", fin["finished_at"]
+                if fin.get("note"):
+                    reason += f"; {fin['note']}"
             elif step.name in force:
                 status, reason = "to run", "forced"
             elif entry.exists():
@@ -249,9 +255,12 @@ def run_steps(exp_dir: Path, store: Store,
                     aside = store.set_aside(step.kind, key)
                     reason += f"; previous kept as {aside.name}" if aside else ""
                 entry.mkdir(parents=True, exist_ok=True)
-                step.run(entry, upstream)
-                fin = store.finish(step.kind, key, step.output_hash(entry))
+                note = step.run(entry, upstream)
+                fin = store.finish(step.kind, key, step.output_hash(entry),
+                                   note)
                 status = "ran"
+                if note:
+                    reason += f"; {note}"
             if fin is not None and status in ("done", "ran"):
                 done[me] = Done(entry, fin["output_hash"])
                 if mode != "dry-run":
@@ -341,6 +350,22 @@ class ExperimentSteps:
         return self._built[k]
 
 
+def _finished(label: str, step: str, res: Any, out: Path) -> str | None:
+    """None for a complete run, a note naming its error rows for a run
+    complete with errors (errors are rows: --force STEP retries them, and
+    the cache serves every ok row again); StepIncomplete otherwise."""
+    marker = res.marker or {}
+    status = marker.get("status")
+    if status == "complete":
+        return None
+    if status == "complete_with_errors":
+        counts = marker.get("counts", {})
+        bad = {k: counts[k] for k in ("error", "tool_error") if counts.get(k)}
+        return f"{label}: error rows {bad} (--force {step} retries them)"
+    raise StepIncomplete(f"{label}: ended {status!r} in {out}; run again to "
+                         f"resume")
+
+
 def _point_at(exp: Experiment, out: Path) -> Experiment:
     """A shallow copy of `exp` writing to `out` (the backend shared, so no
     model is loaded again).  The job hash does not read `out`, so a key
@@ -370,15 +395,10 @@ class _RunStep:
     def key(self, upstream: Mapping[str, Done]) -> str:
         return self.owner.experiment(upstream).job_hash()
 
-    def run(self, out: Path, upstream: Mapping[str, Done]) -> None:
+    def run(self, out: Path, upstream: Mapping[str, Done]) -> str | None:
         exp = _point_at(self.owner.experiment(upstream), out / SINK)
-        h = exp.job_hash()
         exp.analyse = None
-        res = exp.run()
-        status = res.marker["status"] if res.marker else None
-        if status not in ("complete", "complete_with_errors"):
-            raise StepIncomplete(f"{self.name}: job {h} ended {status!r} "
-                                 f"in {out}; run again to resume")
+        return _finished(self.name, self.name, exp.run(), out)
 
     def output_hash(self, out: Path) -> str:
         return _sha256(out / SINK)
@@ -460,13 +480,11 @@ class PythonExperiments:
         return digest({n: e.job_hash() for n, e in
                        sorted(self._experiments(upstream).items())})
 
-    def run(self, out: Path, upstream: Mapping[str, Done]) -> None:
-        for n, exp in sorted(self._experiments(upstream).items()):
-            res = _point_at(exp, out / f"{n}.jsonl").run()
-            status = res.marker["status"] if res.marker else None
-            if status not in ("complete", "complete_with_errors"):
-                raise StepIncomplete(f"{self.name}: {n} ended {status!r} in "
-                                     f"{out}; run again to resume")
+    def run(self, out: Path, upstream: Mapping[str, Done]) -> str | None:
+        notes = [_finished(f"{self.name}/{n}", self.name,
+                           _point_at(exp, out / f"{n}.jsonl").run(), out)
+                 for n, exp in sorted(self._experiments(upstream).items())]
+        return "; ".join(n for n in notes if n) or None
 
     def output_hash(self, out: Path) -> str:
         return digest({f.name: _sha256(f) for f in sorted(out.glob("*.jsonl"))

@@ -409,7 +409,7 @@ def configs():
                   "backend": {"type": "echo"}, "grid": {"model": ["echo"]}}}
 
 
-def steps(exp_dir, resolved):
+def steps(exp_dir, resolved, store_root):
     run, _ = ExperimentSteps(exp_dir, resolved["x"]).steps()
     return {"x": [run]}
 '''
@@ -424,3 +424,11 @@ def test_config_py_steps_replace_the_default_pair(tmp_path):
     (ws / "configs" / "config.py").write_text(STEPS_HOOK)
     own = experiment_steps(ws, resolve_experiment(ws))
     assert {n: [s.name for s in v] for n, v in own.items()} == {"x": ["run"]}
+
+
+def test_no_configs_needs_steps(tmp_path):
+    from evalcore.workspace import experiment_steps
+    ws = workspace(tmp_path, "a", [0.0])
+    (ws / "configs" / "config.py").write_text("def configs():\n    return {}\n")
+    with pytest.raises(ConfigError, match="defines no steps"):
+        experiment_steps(ws, resolve_experiment(ws))

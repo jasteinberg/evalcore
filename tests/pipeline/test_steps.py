@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -415,3 +416,32 @@ def test_function_step_keys_on_its_config_and_inputs(tmp_path):
     run_steps(ws, store, {"c": pipeline("ABC", 1)}, "run")    # input changed
     assert len(calls) == 3
     assert (ws / "outputs" / "c" / "count" / "n.txt").read_text() == "3"
+
+
+def test_a_finished_steps_note_stays_in_every_plan(tmp_path):
+    @dataclass
+    class Noted(Writes):
+        def run(self, out, upstream):
+            super().run(out, upstream)
+            return "2 error rows"
+
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    rows = run_steps(ws, store, {"c": [Noted("gen", "A")]}, "run")
+    assert rows[0].reason == "no output; 2 error rows"
+    later = run_steps(ws, store, {"c": [Noted("gen", "A")]}, "dry-run")
+    assert later[0].status == "done" and later[0].reason.endswith("; 2 error rows")
+    fin = json.loads((ws / "outputs" / "c" / "gen" / "FINISHED.json").read_text())
+    assert fin["note"] == "2 error rows"
+
+
+def test_error_rows_finish_with_a_note_naming_the_step(tmp_path):
+    from evalcore.steps import _finished
+    res = types.SimpleNamespace(marker={"status": "complete_with_errors",
+                                        "counts": {"ok": 8, "error": 2}})
+    assert _finished("judges/haiku", "judges", res, tmp_path) == (
+        "judges/haiku: error rows {'error': 2} (--force judges retries them)")
+    assert _finished("run", "run", types.SimpleNamespace(
+        marker={"status": "complete"}), tmp_path) is None
+    with pytest.raises(StepIncomplete, match="'incomplete'"):
+        _finished("run", "run", types.SimpleNamespace(
+            marker={"status": "incomplete"}), tmp_path)

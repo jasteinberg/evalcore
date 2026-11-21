@@ -34,10 +34,12 @@ the runner builds the experiment (`build(..., cache_root=store root)`), so
 every experiment shares one response cache and no config names a machine
 path.
 
-`configs/config.py` may also define `steps(exp_dir, resolved) -> {name:
-[Step]}` (resolved: {name: resolved config}) for steps of its own, such as
-a judge panel over several configs' runs; without it each config is
-evalcore's run and analyse steps (`experiment_steps`).
+`configs/config.py` may also define `steps(exp_dir, resolved, store_root)
+-> {name: [Step]}` (resolved: {name: resolved config}; store_root, where a
+step built in Python puts its cache) for steps of its own, such as a judge
+panel over several configs' runs.  Without it each config is evalcore's run
+and analyse steps (`experiment_steps`).  configs() may return {} only when
+steps() is defined.
 
 Resolving builds every component, as `python -m evalcore run --dry-run`
 does: an "hf" backend loads its weights.
@@ -297,19 +299,21 @@ def experiment_configs(exp_dir: Path) -> dict[str, Any]:
     if not isinstance(objs, Mapping):
         raise ConfigError(f"{path}: configs() must return {{name: config}}, "
                           f"got {type(objs).__name__}")
-    if not objs:
-        raise ConfigError(f"{path}: configs() returned nothing")
     return dict(objs)
 
 
 def experiment_steps(exp_dir: Path, resolved: Sequence[Resolved],
                      cache_root: Path | None = None) -> dict[str, list[Any]]:
     """{name: [steps]}: the experiment's own steps(exp_dir, {name: resolved
-    config}) when config.py defines it, else evalcore's run and analyse
-    steps for each config (cache_root: see build)."""
+    config}, cache_root) when config.py defines it, else evalcore's run and
+    analyse steps for each config (cache_root: see build)."""
     from .steps import ExperimentSteps  # steps imports this module
     by_name = {r.name: r.config for r in resolved}
-    own = _call(exp_dir, "steps", exp_dir.resolve(), by_name, required=False)
+    own = _call(exp_dir, "steps", exp_dir.resolve(), by_name, cache_root,
+                required=False)
+    if own is None and not by_name:
+        raise ConfigError(f"{exp_dir}: configs() returned nothing and "
+                          f"config.py defines no steps()")
     if own is not None:
         if not isinstance(own, Mapping):
             raise ConfigError(f"{exp_dir}: steps() must return {{name: "
