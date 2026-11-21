@@ -1,0 +1,410 @@
+"""Steps, the store, and the runner that links a workspace to the store.
+
+A pipeline is a sequence of steps per config.  A step reads the outputs of
+earlier steps (its `inputs`, by step name) and writes one output directory.
+Each output lives once, in the store, under its step key:
+
+    <store>/steps/<kind>-<key16>/        the output, FINISHED.json written last
+    <workspace>/outputs/<config>/<name>  -> that entry (a relative link)
+
+    key = step.key(upstream)     upstream: {input name: Done(path, output_hash)}
+
+The key states what the output IS, so two configs (or two experiments)
+whose step has the same key share one stored output, and a step reruns
+only when its key changes.  Code is not in the key: every FINISHED.json
+records the checkout that made it, and `force` reruns a step whose key is
+unchanged (the previous output is kept, renamed, never deleted).
+
+A step is done when its entry holds FINISHED.json with that key.  An
+entry without it is an unfinished run: running again resumes it (for an
+evalcore run, by unit id, so finished calls are not repeated).
+
+evalcore's own steps (`ExperimentSteps`) are two:
+
+    evalcore.run      key = Experiment.job_hash(): task items in full, the
+                      request keys, backend identity, repeats.  Workers,
+                      retries and cache_dir do not enter, so changing them
+                      reuses the output.  The entry holds the sink, its
+                      manifest and events, the calibration, the marker and
+                      run.json.  No analyses.
+    evalcore.analyse  key = digest(resolved config, sha256 of the run's
+                      sink).  The entry links the run's sink files and
+                      holds the analysis CSVs and its own run.json.
+
+So editing an analysis reruns only the analysis, with no model calls, and
+two experiments with the same job but different analyses do not write
+into one directory.
+
+Drafted with the assistance of Claude (Anthropic).
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import re
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from .core.records import utc_now, write_atomic
+from .core.spec import digest
+from .pipeline import Experiment, checkout
+from .registry import ConfigError
+
+__all__ = ["Done", "ExperimentSteps", "PlanRow", "Step", "StepIncomplete",
+           "Store", "run_steps"]
+
+FINISHED = "FINISHED.json"
+KEY_LEN = 16
+STEPS_JSON = "steps.json"
+OUTPUTS = "outputs"
+SINK = "rows.jsonl"
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+class StepIncomplete(RuntimeError):
+    """A step ran but its output is not finished (a halted or incomplete
+    evalcore run): no FINISHED.json is written, so nothing downstream runs
+    on it, and the next run resumes the entry."""
+
+
+@dataclass(frozen=True)
+class Done:
+    """A finished upstream output: where it is and what it holds."""
+    path: Path
+    output_hash: str
+
+
+class Step(Protocol):
+    """One step of a pipeline.
+
+    kind         the store namespace ("evalcore.run"): entries are
+                 <kind>-<key16>, so steps of different kinds never share one
+    name         the step's name within its config's pipeline, which is the
+                 link name and what later steps list in `inputs`
+    inputs       names of earlier steps whose outputs this one reads
+    key          what the output is, from the step's config and its
+                 inputs' output hashes; never from a file path
+    run          write the output into `out` (the store entry), resuming
+                 what is there; raise StepIncomplete if it is not finished
+    output_hash  the content hash of what downstream steps read"""
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def inputs(self) -> Sequence[str]: ...
+
+    def key(self, upstream: Mapping[str, Done]) -> str: ...
+
+    def run(self, out: Path, upstream: Mapping[str, Done]) -> None: ...
+
+    def output_hash(self, out: Path) -> str: ...
+
+
+# ---- the store -----------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Store:
+    """Step outputs by kind and key, under `root`/steps."""
+    root: Path
+
+    def entry(self, kind: str, key: str) -> Path:
+        if not _NAME.match(kind):
+            raise ConfigError(f"step kind {kind!r} is not a file-safe name")
+        if len(key) < KEY_LEN:
+            raise ConfigError(f"step key {key!r}: shorter than {KEY_LEN}")
+        return self.root / "steps" / f"{kind}-{key[:KEY_LEN]}"
+
+    def finished(self, kind: str, key: str) -> dict[str, Any] | None:
+        """The entry's FINISHED.json, or None.  One naming the same
+        16-character prefix but another full key is refused (a prefix
+        collision, or a hand-made entry)."""
+        f = self.entry(kind, key) / FINISHED
+        if not f.exists():
+            return None
+        rec: dict[str, Any] = json.loads(f.read_text())
+        if rec["kind"] != kind or rec["key"] != key:
+            raise ConfigError(f"{f}: records {rec['kind']} {rec['key']}, "
+                              f"not {kind} {key}")
+        return rec
+
+    def finish(self, kind: str, key: str, output_hash: str) -> dict[str, Any]:
+        """Write FINISHED.json, last, into the entry."""
+        rec = {"kind": kind, "key": key, "output_hash": output_hash,
+               "finished_at": utc_now(), "code": checkout()}
+        text = json.dumps(rec, indent=2, sort_keys=True) + "\n"
+        write_atomic(self.entry(kind, key) / FINISHED,
+                     lambda tmp: tmp.write_text(text))
+        return rec
+
+    def set_aside(self, kind: str, key: str) -> Path | None:
+        """Rename an existing entry to <entry>.replaced-<time>, so a forced
+        rerun starts empty and nothing is deleted.  Returns the new name."""
+        e = self.entry(kind, key)
+        if not e.exists():
+            return None
+        stamp = utc_now().replace(":", "").replace("-", "")
+        dest = e.with_name(f"{e.name}.replaced-{stamp}")
+        e.rename(dest)
+        return dest
+
+
+def link(link_path: Path, target: Path) -> None:
+    """`link_path` -> `target` as a RELATIVE symlink, replacing an existing
+    link (never a real file or directory).  The relative path is taken from
+    the link's resolved parent to the target's resolved parent: resolving
+    the target itself would follow a link that is the target."""
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink():
+        link_path.unlink()
+    elif link_path.exists():
+        raise ConfigError(f"{link_path}: exists and is not a link")
+    rel = os.path.relpath(target.parent.resolve() / target.name,
+                          link_path.parent.resolve())
+    link_path.symlink_to(rel)
+
+
+# ---- the runner ----------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PlanRow:
+    """One step of one config, as the runner found (and left) it."""
+    config: str
+    step: str
+    kind: str
+    key: str | None          # None while an input is not finished
+    status: str              # done | ran | to run | waits | linked
+    reason: str
+
+
+def run_steps(exp_dir: Path, store: Store,
+              pipelines: Mapping[str, Sequence[Step]], mode: str,
+              force: frozenset[str] = frozenset()) -> list[PlanRow]:
+    """Plan, link or run every config's steps in order.
+
+    mode "dry-run"  report each step's key and whether it is done; no
+                    step runs, nothing is written
+    mode "link"     link finished outputs into outputs/<config>/<step>;
+                    nothing runs
+    mode "run"      run every step not done (or named in `force`), then
+                    link
+
+    The keys found are written to <exp_dir>/steps.json ({config: {step:
+    {kind, key}}}) in "link" and "run", so the experiment's tracked text
+    names its outputs and `link` rebuilds the links from the store."""
+    if mode not in ("dry-run", "link", "run"):
+        raise ConfigError(f"mode {mode!r}: dry-run, link or run")
+    names = {s.name for steps in pipelines.values() for s in steps}
+    unknown = sorted(force - names)
+    if unknown:
+        raise ConfigError(f"force: no step named {unknown}")
+    rows: list[PlanRow] = []
+    record: dict[str, dict[str, dict[str, str]]] = {}
+    for config in sorted(pipelines):
+        done: dict[str, Done] = {}
+        seen: set[str] = set()
+        for step in pipelines[config]:
+            if step.name in seen:
+                raise ConfigError(f"{config}: step {step.name!r} twice")
+            late = [i for i in step.inputs if i not in seen]
+            if late:
+                raise ConfigError(f"{config}: step {step.name!r} reads "
+                                  f"{late}, which do not come before it")
+            seen.add(step.name)
+            waiting = [i for i in step.inputs if i not in done]
+            if waiting:
+                rows.append(PlanRow(config, step.name, step.kind, None,
+                                    "waits", f"after {waiting}"))
+                continue
+            upstream = {i: done[i] for i in step.inputs}
+            key = step.key(upstream)
+            fin = store.finished(step.kind, key)
+            entry = store.entry(step.kind, key)
+            if fin is not None and step.name not in force:
+                status, reason = "done", fin["finished_at"]
+            elif step.name in force:
+                status, reason = "to run", "forced"
+            elif entry.exists():
+                status, reason = "to run", "unfinished output (resumes)"
+            else:
+                status, reason = "to run", "no output"
+            if mode == "run" and status == "to run":
+                if step.name in force:
+                    aside = store.set_aside(step.kind, key)
+                    reason += f"; previous kept as {aside.name}" if aside else ""
+                entry.mkdir(parents=True, exist_ok=True)
+                step.run(entry, upstream)
+                fin = store.finish(step.kind, key, step.output_hash(entry))
+                status = "ran"
+            if fin is not None and status in ("done", "ran"):
+                done[step.name] = Done(entry, fin["output_hash"])
+                if mode != "dry-run":
+                    link(exp_dir / OUTPUTS / config / step.name, entry)
+                    record.setdefault(config, {})[step.name] = {
+                        "kind": step.kind, "key": key}
+            rows.append(PlanRow(config, step.name, step.kind, key, status,
+                                reason))
+    if mode != "dry-run":
+        text = json.dumps(record, indent=2, sort_keys=True) + "\n"
+        write_atomic(exp_dir / STEPS_JSON, lambda tmp: tmp.write_text(text))
+    return rows
+
+
+def format_plan(rows: Sequence[PlanRow]) -> str:
+    lines = []
+    for r in rows:
+        key = r.key[:KEY_LEN] if r.key else "-"
+        lines.append(f"{r.config:24} {r.step:12} {key:16} {r.status:7} "
+                     f"{r.reason}")
+    return "\n".join(lines)
+
+
+def broken_links(exp_dir: Path) -> list[Path]:
+    """Links under outputs/ whose target does not exist."""
+    root = exp_dir / OUTPUTS
+    if not root.exists():
+        return []
+    return sorted(p for p in root.rglob("*") if p.is_symlink()
+                  and not p.exists())
+
+
+# ---- evalcore's steps ------------------------------------------------------------
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+ConfigFor = Callable[[Mapping[str, Done]], Mapping[str, Any]]
+
+
+@dataclass
+class ExperimentSteps:
+    """An evalcore config as two steps, `run` then `analyse` (see the
+    module docstring).  `config` is a resolved config without "out"
+    (workspace.resolve), or a function of the upstream outputs returning
+    one, for a config that reads an earlier step's output (its file
+    task's path named from `upstream[name].path`).  `inputs` names those
+    earlier steps.  Relative inputs are found against `exp_dir`.
+
+    Building an Experiment loads a local model's weights, so it is built
+    once per job and reused: the run step's key builds it, the run step
+    runs it, and the analyse step runs a copy pointed at its own entry."""
+
+    exp_dir: Path
+    config: Mapping[str, Any] | ConfigFor
+    inputs: Sequence[str] = ()
+    run_name: str = "run"
+    analyse_name: str = "analyse"
+    _built: dict[str, Experiment] = field(default_factory=dict, init=False,
+                                          repr=False)
+
+    def steps(self) -> list[Step]:
+        return [_RunStep(self), _AnalyseStep(self)]
+
+    def resolved(self, upstream: Mapping[str, Done]) -> dict[str, Any]:
+        cfg = (self.config(upstream) if callable(self.config)
+               else self.config)
+        if "out" in cfg:
+            raise ConfigError("ExperimentSteps: the config sets 'out', which "
+                              "the store entry decides")
+        return dict(cfg)
+
+    def experiment(self, upstream: Mapping[str, Done]) -> Experiment:
+        """The Experiment for these upstream outputs, built once (keyed on
+        the resolved config), its out in a temporary directory until a
+        step points it at its entry."""
+        from .workspace import build  # workspace imports pipeline
+        cfg = self.resolved(upstream)
+        k = digest(cfg)
+        if k not in self._built:
+            with tempfile.TemporaryDirectory() as tmp:
+                self._built[k] = build(self.exp_dir, cfg, Path(tmp) / SINK)
+        return self._built[k]
+
+
+def _point_at(exp: Experiment, out: Path) -> Experiment:
+    """A shallow copy of `exp` writing to `out` (the backend shared, so no
+    model is loaded again).  The job hash does not read `out`, so a key
+    computed before stays the key; the resolved config records the new
+    out."""
+    exp = copy.copy(exp)
+    exp.out = out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if exp.config is not None:
+        exp.config = {**exp.config, "out": str(out)}
+    return exp
+
+
+@dataclass
+class _RunStep:
+    owner: ExperimentSteps
+    kind: str = "evalcore.run"
+
+    @property
+    def name(self) -> str:
+        return self.owner.run_name
+
+    @property
+    def inputs(self) -> Sequence[str]:
+        return self.owner.inputs
+
+    def key(self, upstream: Mapping[str, Done]) -> str:
+        return self.owner.experiment(upstream).job_hash()
+
+    def run(self, out: Path, upstream: Mapping[str, Done]) -> None:
+        exp = _point_at(self.owner.experiment(upstream), out / SINK)
+        h = exp.job_hash()
+        exp.analyse = None
+        res = exp.run()
+        status = res.marker["status"] if res.marker else None
+        if status not in ("complete", "complete_with_errors"):
+            raise StepIncomplete(f"{self.name}: job {h} ended {status!r} "
+                                 f"in {out}; run again to resume")
+
+    def output_hash(self, out: Path) -> str:
+        return _sha256(out / SINK)
+
+
+@dataclass
+class _AnalyseStep:
+    owner: ExperimentSteps
+    kind: str = "evalcore.analyse"
+
+    @property
+    def name(self) -> str:
+        return self.owner.analyse_name
+
+    @property
+    def inputs(self) -> Sequence[str]:
+        return (*self.owner.inputs, self.owner.run_name)
+
+    def key(self, upstream: Mapping[str, Done]) -> str:
+        return digest({"config": self.owner.resolved(upstream),
+                       "rows": upstream[self.owner.run_name].output_hash})
+
+    def run(self, out: Path, upstream: Mapping[str, Done]) -> None:
+        run_dir = upstream[self.owner.run_name].path
+        # the run's sink and the files beside it that analyses read; what
+        # the analyse and report stages write is this step's own
+        own = {f"{SINK}.{n}" for n in ("analysis", "run.json", "config.json",
+                                       "done", "repo.patch", "script.py")}
+        for f in sorted(run_dir.iterdir()):
+            if f.name.startswith(SINK) and f.name not in own:
+                link(out / f.name, f)
+        exp = _point_at(self.owner.experiment(upstream), out / SINK)
+        exp.calibrate = exp.dry_run = exp.execute = None
+        exp.run()
+
+    def output_hash(self, out: Path) -> str:
+        adir = out / f"{SINK}.analysis"
+        files = sorted(adir.iterdir()) if adir.exists() else []
+        return digest({f.name: _sha256(f) for f in files})

@@ -1,0 +1,331 @@
+"""Steps, the store and the runner.
+
+The runner's logic is tested on toy steps that count their runs (expected
+counts by hand).  evalcore's own steps are tested against the JSON route
+(`from_config` and `Experiment.run`, which predate the steps): the run
+step's key is that experiment's job hash, and the analyse step writes the
+CSVs that route writes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from evalcore import digest, from_config
+from evalcore.registry import ConfigError
+from evalcore.steps import (
+    Done,
+    ExperimentSteps,
+    StepIncomplete,
+    Store,
+    broken_links,
+    run_steps,
+)
+from evalcore.workspace import resolve
+
+pytestmark = pytest.mark.filterwarnings(
+    # plumbing fixtures are deliberately tiny. Caveats are tested in test_stats
+    "ignore:.*carry caveats:RuntimeWarning")
+
+
+# ---- toy steps ---------------------------------------------------------------
+
+@dataclass
+class Writes:
+    """Writes `value` (plus its input's text) to out/value.txt."""
+    name: str
+    value: str
+    inputs: Sequence[str] = ()
+    kind: str = "toy"
+    runs: list[Path] = field(default_factory=list)
+    fail: bool = False
+
+    def key(self, upstream: Mapping[str, Done]) -> str:
+        return digest({"value": self.value,
+                       "up": {k: d.output_hash for k, d in upstream.items()}})
+
+    def run(self, out: Path, upstream: Mapping[str, Done]) -> None:
+        self.runs.append(out)
+        text = self.value + "".join((d.path / "value.txt").read_text()
+                                    for d in upstream.values())
+        (out / "value.txt").write_text(text)
+        if self.fail:
+            raise StepIncomplete("halted")
+
+    def output_hash(self, out: Path) -> str:
+        return hashlib.sha256((out / "value.txt").read_bytes()).hexdigest()
+
+
+def toy(a: str = "A", b: str = "B") -> tuple[Writes, Writes]:
+    return Writes("gen", a), Writes("fit", b, inputs=("gen",))
+
+
+def test_entry_layout(tmp_path):
+    key = "0123456789abcdef" + "f" * 16
+    assert (Store(tmp_path).entry("toy", key)
+            == tmp_path / "steps" / "toy-0123456789abcdef")
+
+
+def test_first_run_runs_all_then_all_are_done(tmp_path):
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    gen, fit = toy()
+    rows = run_steps(ws, store, {"c": [gen, fit]}, "run")
+    assert [r.status for r in rows] == ["ran", "ran"]
+    assert (ws / "outputs" / "c" / "fit" / "value.txt").read_text() == "BA"
+    rows = run_steps(ws, store, {"c": [gen, fit]}, "run")
+    assert [r.status for r in rows] == ["done", "done"]
+    assert len(gen.runs) == len(fit.runs) == 1
+
+
+def test_only_steps_downstream_of_a_change_rerun(tmp_path):
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    run_steps(ws, store, {"c": list(toy())}, "run")
+    gen, fit = toy(b="B2")                     # only fit changed
+    assert [r.status for r in run_steps(ws, store, {"c": [gen, fit]}, "run")
+            ] == ["done", "ran"]
+    gen, fit = toy(a="A2")                     # gen changed: both rerun
+    assert [r.status for r in run_steps(ws, store, {"c": [gen, fit]}, "run")
+            ] == ["ran", "ran"]
+    assert (ws / "outputs" / "c" / "fit" / "value.txt").read_text() == "BA2"
+
+
+def test_two_configs_with_one_key_share_one_output(tmp_path):
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    gen1, fit1 = toy(b="x")
+    gen2, fit2 = toy(b="y")
+    run_steps(ws, store, {"c1": [gen1, fit1], "c2": [gen2, fit2]}, "run")
+    assert len(gen1.runs) + len(gen2.runs) == 1
+    assert len(list((store.root / "steps").glob("toy-*"))) == 3
+    assert ((ws / "outputs" / "c1" / "gen").resolve()
+            == (ws / "outputs" / "c2" / "gen").resolve())
+
+
+def test_dry_run_writes_nothing_and_shows_what_waits(tmp_path):
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    gen, fit = toy()
+    rows = run_steps(ws, store, {"c": [gen, fit]}, "dry-run")
+    assert [(r.status, r.reason) for r in rows] == [
+        ("to run", "no output"), ("waits", "after ['gen']")]
+    assert rows[1].key is None
+    assert not ws.exists() and not store.root.exists()
+    assert gen.runs == []
+
+
+def test_force_reruns_and_keeps_the_previous_output(tmp_path):
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    gen, fit = toy()
+    run_steps(ws, store, {"c": [gen, fit]}, "run")
+    rows = run_steps(ws, store, {"c": [gen, fit]}, "run",
+                     force=frozenset({"gen"}))
+    # gen's output is the same text, so fit's key is unchanged: done
+    assert [r.status for r in rows] == ["ran", "done"]
+    assert "previous kept as toy-" in rows[0].reason
+    kept = list((store.root / "steps").glob("toy-*.replaced-*"))
+    assert len(kept) == 1 and (kept[0] / "value.txt").read_text() == "A"
+
+
+def test_force_names_must_be_steps(tmp_path):
+    with pytest.raises(ConfigError, match=r"no step named \['gne'\]"):
+        run_steps(tmp_path, Store(tmp_path), {"c": list(toy())}, "run",
+                  force=frozenset({"gne"}))
+
+
+def test_an_unfinished_step_stops_its_pipeline_and_resumes(tmp_path):
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    gen, fit = toy()
+    gen.fail = True
+    with pytest.raises(StepIncomplete):
+        run_steps(ws, store, {"c": [gen, fit]}, "run")
+    assert fit.runs == []
+    assert not (gen.runs[0] / "FINISHED.json").exists()
+    gen.fail = False
+    rows = run_steps(ws, store, {"c": [gen, fit]}, "dry-run")
+    assert rows[0].reason == "unfinished output (resumes)"
+    run_steps(ws, store, {"c": [gen, fit]}, "run")
+    assert gen.runs[0] == gen.runs[1]                       # same entry
+
+
+def test_link_mode_links_finished_outputs_only(tmp_path):
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    run_steps(tmp_path / "other", store, {"c": list(toy())}, "run")
+    gen, fit = toy()
+    rows = run_steps(ws, store, {"c": [gen, fit], "d": list(toy(a="new"))},
+                     "link")
+    assert [(r.config, r.status) for r in rows] == [
+        ("c", "done"), ("c", "done"), ("d", "to run"), ("d", "waits")]
+    assert gen.runs == [] and (ws / "outputs" / "c" / "fit").is_symlink()
+    assert not (ws / "outputs" / "d").exists()
+    assert json.loads((ws / "steps.json").read_text()) == {
+        "c": {"gen": {"kind": "toy", "key": rows[0].key},
+              "fit": {"kind": "toy", "key": rows[1].key}}}
+
+
+def test_links_are_relative_and_survive_moving_both(tmp_path):
+    root = tmp_path / "a"
+    store, ws = Store(root / "store"), root / "ws"
+    run_steps(ws, store, {"c": list(toy())}, "run")
+    link_path = ws / "outputs" / "c" / "gen"
+    assert not os.path.isabs(os.readlink(link_path))
+    root.rename(tmp_path / "b")
+    assert (tmp_path / "b" / "ws" / "outputs" / "c" / "gen" / "value.txt"
+            ).read_text() == "A"
+
+
+def test_broken_links_are_listed(tmp_path):
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    run_steps(ws, store, {"c": list(toy())}, "run")
+    for e in (store.root / "steps").iterdir():
+        e.rename(e.with_name(e.name + ".gone"))
+    assert broken_links(ws) == [ws / "outputs" / "c" / "fit",
+                                ws / "outputs" / "c" / "gen"]
+
+
+def test_an_input_after_its_reader_is_refused(tmp_path):
+    gen, fit = toy()
+    with pytest.raises(ConfigError, match="do not come before it"):
+        run_steps(tmp_path, Store(tmp_path), {"c": [fit, gen]}, "dry-run")
+
+
+def test_a_finished_record_for_another_key_is_refused(tmp_path):
+    store = Store(tmp_path)
+    k1, k2 = "a" * 16 + "1" * 16, "a" * 16 + "2" * 16     # same 16-char prefix
+    store.entry("toy", k1).mkdir(parents=True)
+    store.finish("toy", k1, "h")
+    with pytest.raises(ConfigError, match="records toy"):
+        store.finished("toy", k2)
+
+
+# ---- evalcore's steps ------------------------------------------------------------
+
+def workspace(tmp_path: Path, n: int = 4) -> Path:
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True)
+    (ws / "tasks.jsonl").write_text("\n".join(
+        json.dumps({"id": f"t{i}", "prompt": f"say {i}", "gold": i,
+                    "grader": "numeric"}) for i in range(n)))
+    return ws
+
+
+def cfg(**over) -> dict:
+    c = {"task": {"type": "file", "path": "tasks.jsonl"},
+         "backend": {"type": "echo"}, "grid": {"model": ["echo"]},
+         "metric": "correct", "options": {"workers": 1}}
+    c.update(over)
+    return c
+
+
+def evalcore_steps(ws: Path, **over) -> list:
+    return ExperimentSteps(ws, resolve("a", cfg(**over), ws).config).steps()
+
+
+def test_run_key_is_the_json_routes_job_hash(tmp_path):
+    ws = workspace(tmp_path)
+    rows = run_steps(ws, Store(tmp_path / "store"),
+                     {"a": evalcore_steps(ws)}, "dry-run")
+    json_route = from_config({**cfg(), "out": str(tmp_path / "j" / "r.jsonl")},
+                             base=ws)
+    assert rows[0].key == json_route.job_hash()
+    assert [r.status for r in rows] == ["to run", "waits"]
+
+
+def test_run_then_analyse_write_what_the_json_route_writes(tmp_path):
+    ws = workspace(tmp_path)
+    store = Store(tmp_path / "store")
+    rows = run_steps(ws, store, {"a": evalcore_steps(ws)}, "run")
+    assert [r.status for r in rows] == ["ran", "ran"]
+    run_dir = ws / "outputs" / "a" / "run"
+    an_dir = ws / "outputs" / "a" / "analyse"
+    assert not (run_dir / "rows.jsonl.analysis").exists()      # run: no analyses
+    assert (an_dir / "rows.jsonl").is_symlink()
+
+    json_out = tmp_path / "j" / "r.jsonl"
+    from_config({**cfg(), "out": str(json_out)}, base=ws).run()
+    json_csvs = sorted(p.name for p in
+                       json_out.with_name("r.jsonl.analysis").iterdir())
+    assert json_csvs and sorted(p.name for p in (an_dir / "rows.jsonl.analysis"
+                                                 ).iterdir()) == json_csvs
+    for name in json_csvs:
+        assert ((an_dir / "rows.jsonl.analysis" / name).read_text()
+                == (json_out.with_name("r.jsonl.analysis") / name).read_text())
+
+
+def test_changing_workers_reuses_the_run(tmp_path):
+    ws = workspace(tmp_path)
+    store = Store(tmp_path / "store")
+    run_steps(ws, store, {"a": evalcore_steps(ws)}, "run")
+    sink = (ws / "outputs" / "a" / "run" / "rows.jsonl").read_bytes()
+    rows = run_steps(ws, store,
+                     {"a": evalcore_steps(ws, options={"workers": 3})}, "run")
+    assert rows[0].status == "done"           # same job: no calls
+    assert rows[1].status == "ran"            # its config changed
+    assert (ws / "outputs" / "a" / "run" / "rows.jsonl").read_bytes() == sink
+
+
+def test_changing_the_analysis_reruns_only_the_analysis(tmp_path):
+    ws = workspace(tmp_path)
+    store = Store(tmp_path / "store")
+    run_steps(ws, store, {"a": evalcore_steps(ws)}, "run")
+    other = {k: v for k, v in cfg().items() if k != "metric"}
+    other["analyses"] = {"att": {"type": "attrition"}}
+    steps = ExperimentSteps(ws, resolve("a", other, ws).config).steps()
+    rows = run_steps(ws, store, {"a": steps}, "run")
+    assert [r.status for r in rows] == ["done", "ran"]
+    adir = ws / "outputs" / "a" / "analyse" / "rows.jsonl.analysis"
+    assert [p.name for p in adir.iterdir()] == ["att.csv"]
+
+
+def test_changing_the_task_reruns_both(tmp_path):
+    ws = workspace(tmp_path)
+    store = Store(tmp_path / "store")
+    first = run_steps(ws, store, {"a": evalcore_steps(ws)}, "run")
+    ws2 = workspace(tmp_path / "second", n=5)
+    rows = run_steps(ws2, store, {"a": evalcore_steps(ws2)}, "run")
+    assert [r.status for r in rows] == ["ran", "ran"]
+    assert rows[0].key != first[0].key
+
+
+def test_a_config_from_an_upstream_output(tmp_path):
+    """An evalcore step whose task file is an earlier step's output: its key
+    follows that file's content."""
+    ws = workspace(tmp_path)
+    store = Store(tmp_path / "store")
+
+    @dataclass
+    class MakeTasks:
+        n: int
+        name: str = "gen"
+        kind: str = "toy.tasks"
+        inputs: Sequence[str] = ()
+
+        def key(self, upstream):
+            return digest({"n": self.n})
+
+        def run(self, out, upstream):
+            (out / "tasks.jsonl").write_text("\n".join(
+                json.dumps({"id": f"t{i}", "prompt": f"say {i}", "gold": i,
+                            "grader": "numeric"}) for i in range(self.n)))
+
+        def output_hash(self, out):
+            return hashlib.sha256((out / "tasks.jsonl").read_bytes()).hexdigest()
+
+    def pipeline(n):
+        ev = ExperimentSteps(ws, lambda up: {
+            **cfg(), "task": {"type": "file",
+                              "path": str(up["gen"].path / "tasks.jsonl")}},
+            inputs=("gen",))
+        return [MakeTasks(n), *ev.steps()]
+
+    first = run_steps(ws, store, {"a": pipeline(3)}, "run")
+    assert [r.status for r in first] == ["ran", "ran", "ran"]
+    assert len((ws / "outputs" / "a" / "run" / "rows.jsonl").read_text()
+               .splitlines()) == 3
+    again = run_steps(ws, store, {"a": pipeline(3)}, "run")
+    assert [r.status for r in again] == ["done", "done", "done"]
+    changed = run_steps(ws, store, {"a": pipeline(4)}, "run")
+    assert [r.status for r in changed] == ["ran", "ran", "ran"]
