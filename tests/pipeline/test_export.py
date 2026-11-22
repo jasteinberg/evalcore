@@ -108,3 +108,11 @@ def test_release_check_fails_on_an_edited_config(ran, tmp_path):
     problems = check_release(tmp_path / "out", [CodeSpec(f"evalcore={repo}@HEAD")],
                              tmp_path / "work")
     assert problems and all("echo/" in p or "dry run" in p for p in problems)
+
+
+def test_rerun_names_must_be_steps_of_some_experiment(ran, tmp_path):
+    repo, store, exp = ran
+    export([exp], tmp_path / "out", store)
+    with pytest.raises(ConfigError, match=r"--rerun \['summary'\]"):
+        check_release(tmp_path / "out", [CodeSpec(f"evalcore={repo}@HEAD")],
+                      tmp_path / "work", rerun=["analyse", "summary"])

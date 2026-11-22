@@ -232,6 +232,12 @@ def check_release(export_dir: Path, code: Sequence[CodeSpec], work: Path,
     """The release check (module docstring).  Returns the problems found;
     an empty list is a pass."""
     record = json.loads((export_dir / EXPORT_JSON).read_text())
+    have = {step for rec in record["experiments"].values()
+            for by_step in rec["steps"].values() for step in by_step}
+    unknown = sorted(set(rerun) - have)
+    if unknown:
+        raise ConfigError(f"--rerun {unknown}: no exported experiment has "
+                          f"such a step")
     if work.exists():
         raise ConfigError(f"{work}: exists; the check starts from nothing")
     shutil.copytree(export_dir, work, symlinks=True)
@@ -264,9 +270,11 @@ def check_release(export_dir: Path, code: Sequence[CodeSpec], work: Path,
                 elif got != (s["key"][:16], "done"):
                     problems.append(f"{name}: {config}/{step} is {got}, the "
                                     f"export has ({s['key'][:16]}, done)")
-        if rerun and not problems:
+        mine = sorted({st for by_step in rec["steps"].values()
+                       for st in by_step} & set(rerun))
+        if mine and not problems:
             argv = ["run", str(exp)]
-            for st in rerun:
+            for st in mine:
                 argv += ["--force", st]
             p = _ws(argv, store.root)
             if p.returncode != 0:
