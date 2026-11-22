@@ -156,10 +156,19 @@ def _pin(spec: CodeSpec, store: Store) -> dict[str, Any]:
     and its build.json entry."""
     commit = _git(spec.repo, "rev-parse", "--verify", f"{spec.ref}^{{commit}}")
     head = _git(spec.repo, "rev-parse", "HEAD")
-    if commit == head and _git(spec.repo, "status", "--porcelain"):
+    # what runs: the packages and the config template.  An uncommitted
+    # edit there, with the ref at HEAD, means the working copy (which the
+    # user may think they are building) differs from the commit built.
+    # Edits elsewhere (a README) cannot change a run.
+    runs = [str(Path(_import_root(spec.repo)).relative_to(spec.repo) / pkg)
+            for pkg in _packages(spec.repo)]
+    if (spec.repo / CONFIGS).is_dir():
+        runs.append(CONFIGS)
+    dirty = _git(spec.repo, "status", "--porcelain", "--", *runs)
+    if commit == head and dirty:
         raise ConfigError(f"{spec.name}: {spec.repo} has uncommitted changes "
-                          f"and {spec.ref} is its HEAD.  A build runs a "
-                          f"commit: commit first")
+                          f"in {runs} and {spec.ref} is its HEAD.  A build "
+                          f"runs a commit: commit first\n{dirty}")
     rel = f"{CODE}/{spec.name}-{commit[:COMMIT_LEN]}"
     tree = store.root / rel
     if tree.exists():

@@ -109,6 +109,20 @@ def test_new_refuses_uncommitted_changes_at_head(tmp_path):
                        Store(tmp_path / "store"))
 
 
+def test_uncommitted_changes_outside_what_runs_do_not_block(tmp_path):
+    """A README edit cannot change a run; an edit in the package or the
+    config template can."""
+    repo = template_repo(tmp_path)
+    (repo / "README.md").write_text("draft\n")
+    build = new_experiment(tmp_path / "e", [CodeSpec(f"toy={repo}@HEAD")],
+                           "toy", Store(tmp_path / "store"))
+    assert build["code"]["toy"]["commit"] == git(repo, "rev-parse", "HEAD")
+    (repo / "configs" / "config.py").write_text(CONFIG + "# edit\n")
+    with pytest.raises(ConfigError, match="uncommitted changes"):
+        new_experiment(tmp_path / "e2", [CodeSpec(f"toy={repo}@HEAD")], "toy",
+                       Store(tmp_path / "store"))
+
+
 def test_an_older_commit_builds_though_the_tree_is_dirty(tmp_path):
     """The worktree is the commit, so the working copy's edits are not in
     the build and do not block it."""
