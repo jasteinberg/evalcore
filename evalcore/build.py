@@ -176,6 +176,10 @@ def _pin(spec: CodeSpec, store: Store) -> dict[str, Any]:
             raise ConfigError(f"{tree}: not at {commit}")
     else:
         tree.parent.mkdir(parents=True, exist_ok=True)
+        # a store deleted by hand leaves its worktrees registered, and git
+        # refuses to add one at a registered path; prune drops only the
+        # registrations whose directories are gone
+        _git(spec.repo, "worktree", "prune")
         _git(spec.repo, "worktree", "add", "--detach", str(tree), commit)
     return {"commit": commit, "tree": _git(tree, "rev-parse", "HEAD^{tree}"),
             "worktree": rel, "packages": _packages(tree)}

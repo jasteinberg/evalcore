@@ -179,6 +179,16 @@ def test_a_hooks_git_environment_does_not_redirect_the_build(tmp_path,
     assert git(other, "worktree", "list").count("\n") == 0
 
 
+def test_a_deleted_store_can_be_rebuilt(tmp_path):
+    repo = template_repo(tmp_path)
+    store = Store(tmp_path / "store")
+    new_experiment(tmp_path / "e1", [CodeSpec(f"toy={repo}@HEAD")], "toy", store)
+    shutil.rmtree(store.root)
+    build = new_experiment(tmp_path / "e2", [CodeSpec(f"toy={repo}@HEAD")],
+                           "toy", store)
+    assert (store.root / build["code"]["toy"]["worktree"]).is_dir()
+
+
 # ---- rebuild -----------------------------------------------------------------
 
 def test_rebuild_repins_and_keeps_history(made):
