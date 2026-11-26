@@ -115,6 +115,30 @@ def test_stalls_are_found(tmp_path):
     assert s["killed_runs"] == 1                         # no run_end
 
 
+def test_runs_are_split_by_line_order_not_by_timestamp(tmp_path):
+    """Two runs, the first one's run_end and the second one's run_start in
+    the same millisecond.  Splitting by time put that run_end in the
+    second run, so the first read as killed.  By line order: two ended
+    runs of one unit each, the first ending at its own run_end."""
+    p = tmp_path / "x.jsonl.events.jsonl"
+    T = "2026-11-21T10:00:00.{:03d}+00:00"
+    lines = [{"t": T.format(0), "event": "run_start", "n_units": 1,
+              "to_go": 1},
+             {"t": T.format(1), "event": "unit", "unit_id": "a",
+              "status": "ok"},
+             {"t": T.format(2), "event": "run_end"},
+             {"t": T.format(2), "event": "run_start"},   # same millisecond
+             {"t": T.format(3), "event": "unit", "unit_id": "b",
+              "status": "ok"},
+             {"t": T.format(4), "event": "run_end"}]
+    p.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    s = summarize_events(p)
+    assert [(r["to_go"], r["units_done"], r["ended"]) for r in s["runs"]] \
+        == [(1, 1, True), (None, 1, True)]
+    assert s["killed_runs"] == 0
+    assert [r["elapsed_s"] for r in s["runs"]] == [0.002, 0.002]
+
+
 def test_a_foreign_text_log_is_parsed_and_unmatched_lines_counted(tmp_path):
     log = tmp_path / "sweep.log"
     log.write_text("2026-10-02 10:00:01 loaded model pythia-70m step=143000\n"

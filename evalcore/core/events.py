@@ -102,11 +102,18 @@ def summarize_events(path: str | Path, prices: Mapping[str, float] | None = None
     retries = ev[ev["event"] == "retry"]
 
     runs = []
-    bounds = [*starts["t"], pd.Timestamp.max.tz_localize("UTC")]
+    # A run is the lines from its run_start up to the next run_start, by
+    # position in the file.  The log is append-only, one write per event,
+    # so line order is the order of events.  Timestamps cannot split runs:
+    # they have millisecond resolution, and a run_end and the next
+    # run_start written in the same millisecond put the run_end in the
+    # wrong run (the earlier run then read as killed).
+    bounds = [*starts.index, len(ev)]
     for k, (_, s) in enumerate(starts.iterrows()):
-        lo, hi = bounds[k], bounds[k + 1]
-        u = units[(units["t"] >= lo) & (units["t"] < hi)]
-        e = ends[(ends["t"] >= lo) & (ends["t"] < hi)]
+        lo = s["t"]
+        a, b = bounds[k], bounds[k + 1]
+        u = units[(units.index >= a) & (units.index < b)]
+        e = ends[(ends.index >= a) & (ends.index < b)]
         last = (e["t"].iloc[0] if len(e) else
                 u["t"].max() if len(u) else lo)
         runs.append({"started": lo.isoformat(), "ended": bool(len(e)),
