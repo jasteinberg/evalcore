@@ -74,6 +74,15 @@ because it finished. Normalised across providers into `meta["truncated"]`.
 
 **Score** — the per-row number a scorer assigns to one response.
 
+**Gold** — the reference answer an item is graded against, taken to be
+correct by definition. Computed exactly for generated tasks, written by people
+for most benchmarks. May be a list of acceptable answers, a set, or
+`gold_docs` for retrieval.
+
+**Grader** — reads a response, compares it with the gold and returns
+`correct` (0 or 1), possibly with more columns. Named per item. A response it
+cannot read is `unparsed`, not wrong.
+
 **Metric** — a scalar computed over many rows (accuracy, mean score, pass@k).
 
 **Estimand** — the population quantity a metric is meant to estimate. The

@@ -1,9 +1,11 @@
 # evalcore
 
-A small, backend-agnostic harness for running evaluations of language
-models and analysing them honestly.
+Evalcore is a small, backend-agnostic harness for running evaluations of language
+models and analysing them with a set of statistical tools: cluster bootstrap
+intervals, paired comparisons, effective sample sizes and multiple-comparison
+corrections.
 
-Drafted with the assistance of Claude (Anthropic).
+*<small>Drafted with the assistance of Claude (Anthropic).</small>*
 
 The same core runs a rate-limited API sweep and a batched local forward
 pass with activation capture. Every model call is content-addressed, so a
@@ -37,7 +39,7 @@ res = exp.run()        # calibrate -> dry run -> execute -> analyse -> report
 print(res.analysis["summary"])
 ```
 
-Or with no code, from a JSON file (the format is documented at the top of
+Alternatively from a JSON config file (the format is documented at the top of
 `evalcore/config.py`):
 
 ```bash
@@ -47,7 +49,7 @@ python -m evalcore summarize runs/log_qa.jsonl     # what the run did, from its 
 python -m evalcore list                            # every component a config can name, with its keys
 ```
 
-A config names every component by type, with that component's own
+A JSON config names every component by type, with that component's own
 arguments:
 
 ```json
@@ -60,11 +62,12 @@ arguments:
  "options": {"prices": {"in": 1.0, "out": 5.0}, "max_cost": 2.0}}
 ```
 
-## How the pieces fit
+## Architecture
 
-There are four entry points, each a layer over the one below it:
+There are entry points at four layers. Each layer adds something to the
+one beneath it, and the table lists them from the bottom up:
 
-| entry point | module | adds to the layer below |
+| entry point | module | adds to the layer beneath |
 |---|---|---|
 | `execute(units, backend, render, score, out)` | `core/runner.py` | (the loop itself) one row per unit, the cache, resume, row statuses, the manifest |
 | `task.run(cells, backend, out)` | `tasks/base.py` | the task's own `render` and `score` |
@@ -79,11 +82,106 @@ calls `core.runner.execute` with the task's `render` and `score`, the
 scripts in `examples/` call `execute` directly, so that each step is
 visible. They skip calibration, the cost check and the report.
 
+### LLM evals
+
+An LLM eval runs a language model, or a system built around one, on a
+fixed set of inputs and scores each output against a reference answer, a
+grading rule or a judge's criteria. Designing one fixes three things:
+
+- **An estimand**: the number the eval is meant to measure, defined on a
+  population of questions. For example, the fraction of last month's
+  support tickets that get an answer a domain expert would accept.
+- **A sampling frame**: how the items, prompts, generations and graders
+  are drawn. This is what sets the error bar.
+- **A scoring function**: the map from a response to a number, such as
+  exact match, a test suite, a rubric or a judge.
+
+Unlike a software test, the output is
+sampled and the inputs are a finite sample of the questions the eval
+covers, so the score it reports, usually the fraction correct, is an
+estimate with an error bar:
+
+$$
+\theta = \mathbb{E}_{x \sim \mathcal{D}}\,\mathbb{E}_{y \sim M(\cdot \mid x)}\big[s(y, x)\big],
+$$
+
+where $x$ is an item drawn from the population $\mathcal{D}$, $y$ is the
+model's response and $s(y, x)$ its score. Two consequences:
+
+- **Items are the sampling unit.** The error bar shrinks with the number
+  of independent items, not of model calls, so repeats and paraphrases of
+  one item count as one cluster (see Clustered resampling).
+- **A score belongs to the whole setup.** The template, decoding settings,
+  tools, items, grader and judge all change $\theta$, and evalcore records
+  each of them with the run.
+
+No amount of data fixes an eval that measures the wrong thing
+([Bowman & Dahl, 2021](https://arxiv.org/abs/2104.02145)), or one whose
+items the model saw in training. [Miller, 2024](https://arxiv.org/abs/2411.00640)
+introduces evals as statistical experiments.
+
+A few terms that recur below and across the field:
+
+| term | means |
+|---|---|
+| harness | the code that turns items into model calls and responses into scores. evalcore is one |
+| scaffold | the loop around a model in an agent: tool definitions, retries, context management |
+| rubric | an explicit list of criteria a response must meet, checked by a person or a judge |
+| judge | a model used to score another model's output (LLM-as-judge) |
+| verifier | a program that decides whether an attempt succeeded, such as a test suite or a compiler |
+| golden set | a small, human-checked dataset treated as ground truth |
+
+### Items, gold answers and graders
+
+The inputs of an eval are its *items*. An item has an `id`, a `prompt`
+and a `gold` answer, the reference ("gold standard") the response is
+judged against. In a task file each item is one JSON record:
+
+```json
+{"id": "w0", "prompt": "How many times does the letter 'r' occur in the word 'strawberry'? Answer with a number.", "gold": 3, "grader": "numeric"}
+```
+
+A *grader*, named by the item, compares the response with the gold and
+returns `correct` (1.0 or 0.0). The built-in graders, in
+`tasks/graders.py`:
+
+| grader | correct when the response |
+|---|---|
+| `exact` | equals the gold after normalisation (lower-cased, punctuation dropped, whitespace collapsed), or one of a list of acceptable answers |
+| `contains` | contains the gold. This rewards verbose answers, so prefer `exact` with `extract` |
+| `numeric` | gives the gold number, within an optional tolerance |
+| `choice` | picks the gold option letter |
+| `yes_no` | answers yes or no as the gold does |
+| `label` | names exactly one of a closed set of options, and it is the gold |
+| `set_f1` | lists exactly the gold set of identifiers |
+| `abstain` | declines, for questions with no available answer |
+
+The gold is computed exactly for the generated tasks that ship with
+evalcore, written by people for most benchmarks, and replaced by a
+language-model judge with stated criteria where no single answer can be
+checked (see Judges). An error in the gold shifts the score however many
+items are run, so no error bar covers it, and the rate of gold errors
+caps the highest score a model can legitimately be credited with. A response the grader cannot
+read is recorded as `unparsed` rather than wrong, and counted in
+attrition.
+
 ### Configs and defaults
 
-A config names each component by `type`. The names are those registered
-in `registry.py`, and `python -m evalcore list` prints every one with its
-arguments and their defaults:
+#### Config structure
+
+A config is a JSON object describing one experiment. Its four required
+keys are `out` (where the rows go), `task`, `backend` and `grid`. Each
+component in it, such as the task or the backend, is written as a
+*spec*: an object whose `type` names the component and whose other keys
+are that component's arguments.
+
+```json
+{"type": "log_qa", "n_traces": 3}
+```
+
+The names a `type` can take are the ones registered for that kind of
+component. `python -m evalcore list` prints every registered name with
+its arguments and their defaults:
 
 ```
 task:
@@ -94,8 +192,55 @@ backend:
   vllm(base_url, revision, default_params=None, timeout=120.0)
 ```
 
-The built-in task names are registered in `config.py`, each on a function
-in `tasks/`:
+#### Building components from specs
+
+Behind every registered name is a *factory*: a Python function or class
+that builds the component. A factory is registered under a kind and a
+name, for example
+
+```python
+@register("backend", "my_server")
+def my_server(url: str, model: str, timeout: float = 60.0) -> Backend:
+    return MyServerBackend(url, model, timeout)
+```
+
+`from_config` reads the config and hands each spec to the registry of its
+kind. The registry looks up the factory named by `type` and calls it with
+the spec's other keys as keyword arguments. A spec nested inside another
+(a retriever inside a backend, an embedder inside a retriever) is built
+the same way.
+
+There is no separate schema file. The factory's Python signature is the
+schema, and the registry checks each spec against it before calling the
+factory:
+
+- **A parameter with no default must be given.** Leaving it out is
+  refused: `backend 'http' requires ['flavour']`.
+- **A parameter with a default may be left out**, and the factory's
+  default is used. These are the optional arguments.
+- **A key that is not a parameter is refused by name**, with the list of
+  allowed keys: `unknown key(s) ['n_trace'] for task 'log_qa'. Allowed:
+  ['fmt', 'max_depth', 'n_spans', 'n_traces', ...]`. Without this check a
+  misspelt key would be silently ignored, and the run would use the
+  default without anyone noticing.
+
+So a config only needs the required arguments plus the ones whose
+defaults you want to change. A factory that takes `**kwargs` accepts any
+key and does its own checking. Parameters after a `*` (keyword-only) are
+not set from the config at all: they are context that the experiment
+supplies, such as the corpus a retriever searches, and a spec that tries
+to set one is refused.
+
+Configs written in Python (see Configs written in Python, below) follow
+the same rules. Each component there is a dataclass mirroring its
+factory, a required argument appears as `REQUIRED` and is refused by its
+dotted path if left unset, and a field left `None` is dropped so that the
+factory's own default applies.
+
+#### The built-in tasks
+
+The built-in task names are registered in `config.py`, each on a
+function in `tasks/`:
 
 | config `type` | function | module |
 |---|---|---|
@@ -106,25 +251,94 @@ in `tasks/`:
 
 A new module in `tasks/` has no config name until a `register("task",
 ...)` call gives it one, in `config.py` or in a plugin (see Your
-components in a config). [docs/custom-task.md](docs/custom-task.md) builds
-a task step by step: a JSONL file, a function, a registered name, a custom
-render and grader, and a built-in task.
+components in a config). [docs/custom-task.md](docs/custom-task.md)
+walks through five ways of writing a task, each going further than the
+one before: a JSONL task file, a task built in Python, a task with a
+registered name, a task with its own render and grader, and a built-in
+task. The first alone is enough for most experiments.
 
-An argument without a default is required, and a key the factory does not
-take is refused by name. A config therefore states only what differs from
-the defaults. `from_config` writes the resolved config to
-`<out>.config.json`, with every default filled in, nested specs included.
-The resolved config is itself a valid config and rebuilds the same job.
-For the five-key config
+#### The resolved config
+
+While `from_config` builds the components, each registry records the spec
+it built with every argument filled in: the ones the config gave, and the
+defaults for the rest, nested specs included. Once everything is built,
+these complete specs replace the ones in the config, and `from_config`
+adds `repeats`, `tags` and every field of `options`, again with defaults
+written out. The result is the *resolved config*. It is kept in memory as
+`exp.config`, and nothing is written to disk at this point.
+
+The file `<out>.config.json` is written when the experiment runs, by its
+last stage. `exp.run()` goes through calibrate, dry run, execute, analyse
+and report, and the report stage writes the resolved config beside
+`run.json`. An experiment built in Python rather than from a config has
+no resolved config, so the report stage saves a copy of the script
+instead (`<out>.script.py`). In both cases, uncommitted changes to the
+package are saved as `<out>.repo.patch`.
+
+The resolved config serves two purposes. It records exactly what ran,
+even if a default later changes in the code. And it is itself a valid
+config: passing it to `from_config` rebuilds the same job.
+
+For example, the five-key config
 
 ```json
 {"out": "runs/log_qa.jsonl", "task": {"type": "log_qa", "n_traces": 3},
  "backend": {"type": "echo"}, "grid": {"model": ["echo"]}, "metric": "correct"}
 ```
 
-the resolved config adds the task's eight other arguments (`fmt`,
-`n_spans`, `seed`, ...), the backend's `latency`, `"repeats": 1`,
-`"tags": {}` and the fifteen fields of `options`.
+resolves to
+
+```json
+{
+ "out": "runs/log_qa.jsonl",
+ "task": {
+  "type": "log_qa",
+  "n_traces": 3,
+  "fmt": "log",
+  "n_spans": 20,
+  "max_depth": 3,
+  "types": ["count", "slowest", "first_fail", "any_fail", "parent", "retries", "total_ms", "failed_ids", "attr", "absent"],
+  "position": null,
+  "seed": 0,
+  "p_error": 0.15,
+  "p_retry": 0.6
+ },
+ "backend": {
+  "type": "echo",
+  "latency": 0.0
+ },
+ "grid": {"model": ["echo"]},
+ "metric": "correct",
+ "inputs": {},
+ "repeats": 1,
+ "tags": {},
+ "options": {
+  "workers": null,
+  "batch_size": null,
+  "attempts": 5,
+  "resume": true,
+  "retry_errors": true,
+  "limit": null,
+  "cache_dir": null,
+  "events": true,
+  "calibrate_n": 5,
+  "recalibrate": false,
+  "calibration_max_age_h": 24.0,
+  "prices": null,
+  "max_cost": null,
+  "confirm": false,
+  "dry_run_only": false
+ }
+}
+```
+
+The resolved config also records `"inputs"`, the sha256 of every file the
+config reads (a file task's `path` and `corpus`, each `.py` plugin),
+keyed by location (`"task.path"`). A config that gives `"inputs"` is
+refused unless every file still has that content, so an input edited
+under the same name cannot pass for the one a run used. A config given as
+a dict finds its relative inputs against `from_config(d, base=...)` when
+`base` is given.
 
 A request parameter such as `max_tokens` can be set in two places:
 
@@ -291,7 +505,7 @@ value_curve("N", "logp", levels=[0.0]), "mine": my_fn}` takes any function
 `(frame, ctx) -> table`, and `analyses.py` has attrition, summary,
 retrieval, value curves and axis curves ready-made.
 
-## Where things live
+## Package layout
 
 The package has three layers. Each can be imported on its own, and nothing
 above `core/backends` knows whether a model is reached over HTTP or run
@@ -352,7 +566,12 @@ locally.
 | `analyses.py` | what the analyse stage computes: any function of the frame |
 | `registry.py` | named factories for every component kind, yours included |
 | `config.py` | an `Experiment` from JSON, built through the registry |
-| `__main__.py` | the command line: `run`, `merge`, `summarize`, `list` |
+| `workspace.py` | configs written in Python: `to_dict`, `from_dict`, `REQUIRED`, `resolve`, the resolved-config directories and their index |
+| `steps.py` | the step contract, the store, `run_steps`. evalcore's run and analyse steps, `PythonExperiments`, `FunctionStep` |
+| `build.py` | `ws new`, `rebuild`, `install-configs`, `run`: experiment directories that pin their code as git worktrees |
+| `export.py` | `ws export` and `ws check-release` |
+| `__main__.py` | the command line: `run`, `merge`, `summarize`, `list`, `ws` |
+
 | `testing.py` | `assert_same`: two results that must agree, compared with a stated tolerance. The golden snapshots use it |
 
 ## Extension points
@@ -460,7 +679,7 @@ key-by-key contract is in the docstring of `HFBackend._probing`.
   clusters for the interval to be honest, zero spread, many rows excluded,
   a crossing most replicates never reach, a calibration resting on two calls.
 
-## The one idea
+## Clustered resampling
 
 The unit of resampling is the **cluster**: a source item together with
 every repeat and every augmentation derived from it, never the row. Under
@@ -705,7 +924,7 @@ For `out="runs/x.jsonl"`:
 | `runs/x.jsonl.calibration.json` | the calibration, reused while fresh |
 | `runs/x.jsonl.analysis/*.csv` | attrition and summary tables |
 | `runs/x.jsonl.run.json` | the report, with the provenance: the commit, a digest of the package source, installed package versions, the command line |
-| `runs/x.jsonl.config.json` | the resolved config: every default written out, nested specs included. It is a config, and rebuilds the same job |
+| `runs/x.jsonl.config.json` | the resolved config: every default written out, nested specs included, and the sha256 of each input file. It is a config, and rebuilds the same job |
 | `runs/x.jsonl.script.py` | for an experiment built in a script, a copy of the script |
 | `runs/x.jsonl.repo.patch` | when the checkout had uncommitted changes, the package's diff against the commit, new files included |
 | `runs/x.jsonl.done` | the job hash and its status (running or complete). On resume a complete job skips its model calls and only re-analyses |
@@ -716,6 +935,286 @@ root `git apply --directory=<package_dir> runs/x.jsonl.repo.patch` (both are
 in `run.json`). The result hashes to the recorded `source_digest`, which also
 identifies the code of a vendored copy with no git.
 
+## Experiment directories
+
+An experiment directory holds one experiment as a build: the commits of
+the code it runs, its configs written in Python, and links to its
+outputs. The outputs live once, in a store shared by every experiment.
+`python -m evalcore ws` makes and runs these directories.
+
+```
+experiments/<id>/                 tracked, in a (private) experiments repo
+  build.json                      per code repo: commit, tree, worktree, packages;
+                                  Python version, installed versions; build hash;
+                                  earlier builds
+  configs/config.py               configs() -> {name: config}, optionally steps()
+  configs/defaults/               component classes copied from a template
+  configs/SOURCE.json             the template's commit, sha256 of each copied file
+  resolved_configs/<name>-<hash8>/config.json, index.json
+  steps.json                      per config and step: the key it produced
+  code/<repo>     -> <store>/code/<repo>-<commit12>         (gitignored)
+  outputs/<config>/<step> -> <store>/steps/<kind>-<key16>   (gitignored)
+
+<store>/                          --store or $EVALCORE_STORE, outside git
+  code/                           git worktrees at the pinned commits
+  steps/                          one directory per step output, FINISHED.json last
+  cache/                          the response cache every experiment shares
+```
+
+Tracked files name the store's contents by relative path only, so
+`build.json` and `steps.json` rebuild the links on another machine.
+
+### A worked example
+
+An experiment that runs offline. The echo backend returns the prompt
+reversed, so it answers "Say 3" with "3 yaS", which the numeric grader
+reads as 3 (correct), and "What is 3+1?" with "?1+3 si tahW", which it
+reads as 1 (wrong). Of the 20 items, 10 are correct by construction. Two
+configs ask for a 95% and an 80% interval on the same job.
+
+```bash
+export EVALCORE_STORE=~/experiment-store         # outside every repo
+cd ~/my-experiments                              # a git repo for experiments
+python -m evalcore ws new experiments/echo-demo \
+    --code evalcore=$HOME/src/evalcore@main --template evalcore
+# built experiments/echo-demo: e3f4e713d77319e7b7ea5f19ea017d28
+```
+
+`ws new` pins the commit `main` points to, as a worktree in the store, and
+copies the template to `experiments/echo-demo/configs/`. Replace its
+`config.py` with
+
+<!-- file: config.py -->
+```python
+from configs.defaults.analyses import Summary
+from configs.defaults.backends import Echo
+from configs.defaults.tasks import FileTask
+
+LEVELS = (0.95, 0.80)            # interval levels: one config each
+
+
+def config(level: float) -> dict:
+    return {
+        "task": FileTask(path="tasks.jsonl"),
+        "backend": Echo(),
+        "grid": {"model": ["echo"]},
+        "repeats": 2,
+        "analyses": {"summary": Summary(metric="correct",
+                                        alpha=round(1 - level, 2))},
+    }
+
+
+def configs() -> dict:
+    return {f"ci{round(100 * level)}": config(level) for level in LEVELS}
+```
+
+and write the task file from the experiment directory with
+`python make_tasks.py`:
+
+<!-- file: make_tasks.py -->
+```python
+import json
+
+say = [{"id": f"say{d}", "prompt": f"Say {d}", "gold": d} for d in range(10)]
+add = [{"id": f"add{d}", "prompt": f"What is {d}+1?", "gold": d + 1}
+       for d in range(10)]
+with open("tasks.jsonl", "w") as f:
+    for item in say + add:
+        f.write(json.dumps({**item, "grader": "numeric"}) + "\n")
+```
+
+The dry run resolves both configs, writes `resolved_configs/`, and prints
+the plan. Nothing else is written and no model is called.
+
+```
+$ python -m evalcore ws run experiments/echo-demo --dry-run
+configs: new ['ci80', 'ci95']
+ci80                     run          df700e46b1b83d0a to run  no output
+ci80                     analyse      -                waits   after ['run']
+ci95                     run          df700e46b1b83d0a to run  no output
+ci95                     analyse      -                waits   after ['run']
+```
+
+The two run steps have one key, because the configs are one job: the
+interval level enters only the analysis. The analyse keys are unknown
+until the run's rows exist, since they include the rows' sha256.
+
+```
+$ python -m evalcore ws run experiments/echo-demo
+configs: unchanged ['ci80', 'ci95']
+ci80                     run          df700e46b1b83d0a ran     no output
+ci80                     analyse      60c21154a84eefa2 ran     no output
+ci95                     run          df700e46b1b83d0a done    2026-11-22T01:30:44+00:00
+ci95                     analyse      c45578e58c9d836e ran     no output
+```
+
+`ci95`'s run is done by the time the runner reaches it: `ci80` made it.
+The store now holds one run and two analyses, and the experiment links to
+them:
+
+```
+experiments/echo-demo/
+  build.json                pins evalcore at main's commit
+  configs/config.py         the file above (configs/defaults/: the template's)
+  tasks.jsonl
+  resolved_configs/ci80-15766e85/config.json
+  resolved_configs/ci95-34d70065/config.json
+  resolved_configs/index.json
+  steps.json
+  code/evalcore        -> <store>/code/evalcore-<commit12>
+  outputs/ci80/run     -> <store>/steps/evalcore.run-df700e46b1b83d0a
+  outputs/ci95/run     -> <store>/steps/evalcore.run-df700e46b1b83d0a
+  outputs/ci80/analyse -> <store>/steps/evalcore.analyse-60c21154a84eefa2
+  outputs/ci95/analyse -> <store>/steps/evalcore.analyse-c45578e58c9d836e
+```
+
+The resolved config names the task file as given and records its content:
+
+```json
+"task": {"type": "file", "path": "tasks.jsonl", "name": null, "mapping": null, "corpus": null},
+"inputs": {"task.path": "f4ae85ae199236b0bdd4e0b8b1577fefbf9f2829fff417a570faeb2f6151493a"},
+"analyses": {"summary": {"type": "summary", "metric": "correct", "alpha": 0.05, "method": "bca",
+                         "n_boot": 5000, "seed": 0, "by": null, ...}},
+```
+
+`outputs/<config>/analyse/rows.jsonl.analysis/summary.csv` holds each
+interval. Both are over 20 clusters (40 rows, two repeats per item):
+
+| config | point | 95% / 80% interval | n_clusters | n_rows |
+|---|---|---|---|---|
+| ci95 | 0.50 | [0.30, 0.70] | 20 | 40 |
+| ci80 | 0.50 | [0.35, 0.65] | 20 | 40 |
+
+A second `ws run` finds all four steps done and changes nothing. Adding a
+level, `LEVELS = (0.95, 0.80, 0.50)`, adds one config. Its run is the
+stored one, and only its analysis runs:
+
+```
+$ python -m evalcore ws run experiments/echo-demo
+configs: new ['ci50']
+configs: unchanged ['ci80', 'ci95']
+ci50                     run          df700e46b1b83d0a done    2026-11-22T01:30:44+00:00
+ci50                     analyse      ce01da1d17f599d5 ran     no output
+ci80                     run          df700e46b1b83d0a done    2026-11-22T01:30:44+00:00
+ci80                     analyse      60c21154a84eefa2 done    2026-11-22T01:30:45+00:00
+ci95                     run          df700e46b1b83d0a done    2026-11-22T01:30:44+00:00
+ci95                     analyse      c45578e58c9d836e done    2026-11-22T01:30:45+00:00
+```
+
+Committing `experiments/echo-demo/` records the experiment: its build, its
+configs and the keys of its outputs. `code/` and `outputs/` are links,
+gitignored, and `ws run --link` rebuilds them from the store.
+
+### Configs written in Python
+
+`configs()` returns `{name: config}`. A config is what `from_config` reads,
+without `"out"`: the store entry decides where a run writes. Components are
+the classes in `configs/defaults/` (one per registered component, with the
+factory's defaults, pinned against `registry.schema` by a test) or plain
+`{"type": ...}` dicts. A field left `REQUIRED` is refused by its dotted
+path, for example `example.task.path is REQUIRED`. Every config is built
+through `from_config`, so the Python route and the JSON route give the same
+resolved config. It is written as canonical JSON (sorted keys, indent 2)
+to `resolved_configs/<name>-<hash8>/config.json`, where `hash8` is the
+first 8 hex digits of the blake2b digest of the canonical JSON. The index
+keeps each name's earlier hashes. A resolved file that no longer matches
+its content is refused as edited by hand.
+
+Input files are named relative to the experiment directory, and a
+relative `options.cache_dir` resolves against the store. An absolute path
+in either place is refused. A resolved config therefore holds no machine
+path, and its hash is the same on every machine.
+
+### Steps and the store
+
+A step has a kind (the store namespace), a name, the names of the steps
+it reads, and three functions: `key(upstream)`, `run(out, upstream)` and
+`output_hash(out)`. The key states what the output is. Its code is not
+part of it: `FINISHED.json` records the commit that made each output.
+evalcore runs a config as two steps:
+
+| step | key | entry holds |
+|---|---|---|
+| `evalcore.run` | `Experiment.job_hash()` | the sink, manifest, events, calibration, `run.json`. No analyses |
+| `evalcore.analyse` | digest of the resolved config and the sha256 of the run's sink | links to the run's sink files, the analysis tables, its own `run.json` |
+
+The job hash leaves out workers, retries and the cache directory, so
+changing them reuses the run. An edited analysis gets a new analyse key
+and reruns with no model call. Two configs, or two experiments, whose
+step has one key share one stored output.
+
+A step is done when its entry holds `FINISHED.json` with its key. An
+entry without one is an unfinished run, and the next run resumes it by
+unit id. A run that finishes with error rows is done, and its
+`FINISHED.json` keeps a note naming the error rows, which every later plan
+prints. `--force STEP` reruns a step in an empty entry, keeps the previous
+one as `<entry>.replaced-<time>`, and the cache serves every row that was
+ok.
+
+An input `"c/s"` reads step `s` of config `c`, for example a judge panel
+over the runs of several conditions. A `config.py` that defines
+`steps(exp_dir, resolved, store_root)` replaces the default pair with its
+own steps. `PythonExperiments` runs named Experiments built in Python from
+upstream outputs, keyed on the digest of their job hashes. `FunctionStep`
+runs a function of upstream outputs, keyed on a stated config and the
+upstream output hashes.
+
+### Building and running
+
+```bash
+python -m evalcore ws new experiments/e1 --code evalcore=../evalcore@main \
+    --template evalcore
+python -m evalcore ws run experiments/e1 --dry-run     # keys and status, no call
+python -m evalcore ws run experiments/e1               # run what is not done
+python -m evalcore ws run experiments/e1 --link        # link finished outputs only
+python -m evalcore ws rebuild experiments/e1 --code evalcore=../evalcore@<ref>
+python -m evalcore ws install-configs experiments/e1 [--force]
+```
+
+`ws new` pins each `--code` repo's commit as a git worktree in the store,
+copies the template's `configs/`, and refuses a ref that is the HEAD of a
+tree with uncommitted changes. `ws run` refuses a worktree that is not
+clean at its commit. It then runs itself again in a fresh process, in the
+experiment directory, with the worktrees first on `PYTHONPATH`, and refuses
+to go on unless every package of the build imports from its worktree. An
+editable install of the same package would otherwise be imported
+silently. `ws rebuild` re-pins repos and moves the previous build into
+`build.json`'s history. Rebuilding reruns nothing by itself.
+
+`ws install-configs` brings `configs/` up to the build's template. A file
+the experiment never edited is replaced. A file it edited is refused, and
+nothing is installed, unless `--force` is given. `--force` requires the
+experiment directory to be committed, so the overwritten copy stays in
+git history. `config.py` is the experiment's own and is replaced only with
+`--force`.
+
+### Publishing
+
+```bash
+python -m evalcore ws export experiments/e1 experiments/e2 --to release/ --with-cache
+python -m evalcore ws check-release release/ --code evalcore=<public clone>@<commit> \
+    --work /tmp/check --rerun analyse
+```
+
+`ws export` copies each experiment's tracked text and input files, every
+store entry its `steps.json` names (with their relative links), and with
+`--with-cache` the cached response of every exported row. Machine paths
+occur only in sidecars (`run.json`, `config.json`, event logs), never in
+what an output hash covers. The export rewrites the store root to
+`${EVALCORE_STORE}`, each experiment directory to `${EXPERIMENT}` and the
+home directory to `~`, then refuses, writing no `EXPORT.json`, if a home
+path or the user name remains in any file. `EXPORT.json` records every
+step's kind, key and output hash.
+
+`ws check-release` repeats what a reader does: it copies the export to an
+empty directory, rebuilds each experiment from the given repos (refusing a
+ref that is not the pinned commit), and runs `--dry-run`, which must find
+every step done under the key the export names. Each key is thereby
+recomputed from the public code and the exported configs. `--rerun STEP`
+then reruns the named steps and compares each output hash with the
+exported one. Building an HTTP backend needs an API key, so the check sets
+placeholders where none is set. A passing check calls no model.
+
 ## Outside the package
 
 | path | contents |
@@ -724,6 +1223,7 @@ identifies the code of a vendored copy with no git.
 | `examples/probe_example.py` | steering inside a tiny random-init Qwen2, swept over a scale: candidate scoring, activation capture to sidecars, `value_curves` |
 | `examples/agent_example.py` | a scripted tool-calling model under `AgentBackend`, reaching every episode outcome, with `attrition` |
 | `scripts/preflight.py` | checks an API endpoint before a sweep: auth, request shape, truncation, latency, rate-limit headers |
+| `configs/` | the config template `ws new --template evalcore` copies: `config.py` and `defaults/` (backends, tasks, analyses) |
 | `docs/custom-task.md` | writing a task: a JSONL file, a function, a registered name, a custom render and grader, a built-in task. `tests/test_custom_task_doc.py` runs every file it shows |
 | `GLOSSARY.md` | the vocabulary, and the terms that collide |
 | `tests/golden/` | snapshots of end-to-end outputs. `make snapshots` rewrites them for review |

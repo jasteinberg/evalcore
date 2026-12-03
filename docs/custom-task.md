@@ -1,6 +1,6 @@
 # Writing your own task
 
-Drafted with the assistance of Claude (Anthropic).
+*<small>Drafted with the assistance of Claude (Anthropic).</small>*
 
 A task is three things: the items, how each item becomes a request
 (`render`), and how a response is scored (`score`). This guide builds one
@@ -40,7 +40,7 @@ One JSON record per line, in the canonical format (documented at the top of
   `{"name": "numeric", "rel": 0.01}`. The grader reads `gold`.
 - `cluster` puts a paraphrase in the cluster of its source item. Every
   interval resamples clusters, so `w0` and `w0-p` count as one source item,
-  not two (see "The one idea" in the README).
+  not two (see "Clustered resampling" in the README).
 
 Every record is checked when the file is loaded, and an error names the
 record: a missing or duplicate id, an unknown field, an unknown grader or
