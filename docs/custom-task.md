@@ -4,7 +4,7 @@
 
 A task is three things: the items, how each item becomes a request
 (`render`), and how a response is scored (`score`). This guide builds one
-task four ways, from a data file with no code to a module inside evalcore.
+task five ways, from a data file with no code to a module inside evalcore.
 Each step adds one thing to the step before it, so stop at the first step
 that does what you need.
 

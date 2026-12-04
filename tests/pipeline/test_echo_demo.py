@@ -9,6 +9,7 @@ time and the installed versions), and those are compared by structure."""
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -68,3 +69,15 @@ def test_echo_demo_is_reproduced(tmp_path):
     assert sorted(old["code"]) == sorted(new["code"]) == ["evalcore"]
     assert old["code"]["evalcore"]["packages"] == ["evalcore"]
     assert new["code"]["evalcore"]["packages"] == ["evalcore"]
+
+
+def test_the_readme_shows_the_example_files():
+    """The README's worked example (`<!-- file: ... -->` blocks, run by
+    tests/test_workspace_example.py) and examples/echo-demo hold the same
+    files, so the committed directory is the one the README describes."""
+    readme = (REPO / "README.md").read_text()
+    shown = dict(re.findall(r"<!-- file: (\S+) -->\n```\w*\n(.*?)```",
+                            readme, re.DOTALL))
+    assert sorted(shown) == ["config.py", "make_tasks.py"]
+    assert shown["config.py"] == (DEMO / "configs/config.py").read_text()
+    assert shown["make_tasks.py"] == (DEMO / "make_tasks.py").read_text()
