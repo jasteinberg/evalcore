@@ -57,7 +57,7 @@ from typing import Any
 
 from .build import BUILD_JSON, CONFIGS, IN_BUILD_ENV, CodeSpec, _git_env, rebuild
 from .config import input_files
-from .core.records import utc_now, write_atomic
+from .core.records import read_jsonl, utc_now, write_atomic
 from .registry import ConfigError
 from .steps import FINISHED, STEPS_JSON, Store
 from .workspace import current_configs
@@ -100,18 +100,25 @@ def _copy_tracked(exp: Path, dest: Path) -> list[str]:
     return sorted(inputs)
 
 
-def _request_keys(entry: Path) -> set[str]:
+def _request_keys(entry: Path) -> tuple[set[str], dict[str, int]]:
+    """(the request keys of the rows in the entry's sinks, {sink: lines that
+    did not parse}).  A run killed mid-write and resumed leaves a fragment
+    line in a finished sink; it is counted, as everywhere else rows are
+    read (records.read_jsonl), not fatal."""
     keys: set[str] = set()
-    for f in entry.glob("*.jsonl"):
+    bad: dict[str, int] = {}
+    for f in sorted(entry.glob("*.jsonl")):
         if f.is_symlink() or SIDECAR.search(f.name) or f.name.endswith(
                 ".manifest.jsonl"):
             continue
-        for line in f.read_text().splitlines():
-            if line.strip():
-                k = json.loads(line).get("request_key")
-                if k:
-                    keys.add(k)
-    return keys
+        rows, n_bad = read_jsonl(f)
+        if n_bad:
+            bad[f"{entry.name}/{f.name}"] = n_bad
+        for row in rows:
+            k = row.get("request_key") if isinstance(row, dict) else None
+            if k:
+                keys.add(k)
+    return keys, bad
 
 
 def _scrub(root: Path, subs: Sequence[tuple[str, str]]) -> list[str]:
@@ -160,6 +167,7 @@ def export(exp_dirs: Sequence[Path], to: Path, store: Store,
     record: dict[str, Any] = {"experiments": {}, "exported_at": utc_now()}
     entries: set[str] = set()
     keys: set[str] = set()
+    unreadable: dict[str, int] = {}
     for exp in (e.resolve() for e in exp_dirs):
         inputs = _copy_tracked(exp, to / "experiments" / exp.name)
         build = json.loads((exp / BUILD_JSON).read_text())
@@ -178,7 +186,10 @@ def export(exp_dirs: Sequence[Path], to: Path, store: Store,
                                     to / "store" / "steps" / entry.name,
                                     symlinks=True)
                     entries.add(entry.name)
-                    keys |= _request_keys(entry)
+                    if with_cache:
+                        found, bad = _request_keys(entry)
+                        keys |= found
+                        unreadable.update(bad)
                 rec["steps"].setdefault(config, {})[name] = {
                     **s, "output_hash": fin["output_hash"]}
         record["experiments"][exp.name] = rec
@@ -197,6 +208,8 @@ def export(exp_dirs: Sequence[Path], to: Path, store: Store,
     record["rewritten"] = _scrub(to, subs)
     record["substitutions"] = [rep for _, rep in subs]
     record["cache_entries"] = n_cached
+    if with_cache:
+        record["unreadable_lines"] = unreadable
     leaks = _leaks(to)
     if leaks:
         raise ConfigError(f"export {to}: machine paths or the user name left "

@@ -81,6 +81,21 @@ def test_export_with_cache_copies_each_rows_response(ran, tmp_path):
     assert rec["cache_entries"] == 0
 
 
+def test_export_reads_a_sink_holding_a_crash_fragment(ran, tmp_path):
+    """A run killed mid-write and resumed leaves a terminated fragment line
+    in its finished sink.  The export goes through, and with --with-cache
+    counts the line in EXPORT.json."""
+    _, store, exp = ran
+    steps = json.loads((exp / "steps.json").read_text())
+    entry = store.entry("evalcore.run", steps["echo"]["run"]["key"])
+    sink = entry / "rows.jsonl"
+    first, *rest = sink.read_text().splitlines()
+    sink.write_text("\n".join([first, '{"unit_id": "t9", "req', *rest]) + "\n")
+    export([exp], tmp_path / "plain", store)
+    rec = export([exp], tmp_path / "out", store, with_cache=True)
+    assert rec["unreadable_lines"] == {f"{entry.name}/rows.jsonl": 1}
+
+
 def test_release_check_passes_on_the_export(ran, tmp_path):
     repo, store, exp = ran
     export([exp], tmp_path / "out", store)
