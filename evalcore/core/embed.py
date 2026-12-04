@@ -34,7 +34,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from .backends.base import Fatal, Transient, _retrying
+from .backends.base import Fatal, Transient, _checkpoint, _retrying
 from .records import write_atomic
 from .spec import digest
 
@@ -144,14 +144,6 @@ class FunctionEmbedder(Embedder):
 
     def _embed(self, texts: list[str], role: Role) -> np.ndarray:
         return np.asarray(self.fn(texts, role))
-
-
-def _checkpoint(model: Any) -> dict[str, Any]:
-    """A local model's checkpoint: its path or hub id, and the snapshot
-    loaded (a hub id keeps one name_or_path at every revision)."""
-    return {"model": getattr(model, "name_or_path", None),
-            "commit": getattr(getattr(model, "config", None), "_commit_hash",
-                              None)}
 
 
 def _on_device(model: Any, device: Any, enc: Mapping[str, Any]

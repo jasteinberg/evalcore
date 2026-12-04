@@ -262,6 +262,14 @@ class Backend:
         pass
 
 
+def _checkpoint(model: Any) -> dict[str, Any]:
+    """A local model's checkpoint: its path or hub id, and the snapshot
+    loaded (a hub id keeps one name_or_path at every revision)."""
+    return {"model": getattr(model, "name_or_path", None),
+            "commit": getattr(getattr(model, "config", None), "_commit_hash",
+                              None)}
+
+
 def qualified_name(fn: Any) -> str:
     """`module.qualname` of a function or callable object, the identity of
     a backend or probe defined by one.  Editing the body keeps the name, so

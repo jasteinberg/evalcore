@@ -9,7 +9,8 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from ..embed import _checkpoint, _on_device
+from ..backends.base import _checkpoint
+from ..embed import _on_device
 from .base import Hit, Retriever, _uses_repeat
 
 
