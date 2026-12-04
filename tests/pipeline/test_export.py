@@ -131,3 +131,56 @@ def test_rerun_names_must_be_steps_of_some_experiment(ran, tmp_path):
     with pytest.raises(ConfigError, match=r"--rerun \['summary'\]"):
         check_release(tmp_path / "out", [CodeSpec(f"evalcore={repo}@HEAD")],
                       tmp_path / "work", rerun=["analyse", "summary"])
+
+
+def test_export_refuses_steps_made_from_an_older_config(ran, tmp_path):
+    """A config edited and only dry-run: resolved_configs/ is new,
+    steps.json still names the old outputs.  The export refuses."""
+    _, store, exp = ran
+    cfg = exp / "configs" / "config.py"
+    cfg.write_text(cfg.read_text().replace('"workers": 1',
+                                           '"workers": 1, "limit": 2'))
+    assert ws("run", str(exp), "--dry-run", store=store.root,
+              cwd=tmp_path).returncode == 0
+    with pytest.raises(ConfigError, match=r"steps.json does not match .*"
+                                          r"echo/run \(made from"):
+        export([exp], tmp_path / "out", store)
+    assert not (tmp_path / "out").exists()
+
+
+def test_export_with_cache_reads_the_configs_cache_dir(ran, tmp_path):
+    """options.cache_dir "responses" is <store>/responses: its entries for
+    the exported rows are copied there, one per distinct request (3 items,
+    one repeat).  cache_dir is not in the job hash, so the run is forced
+    to fill the cache."""
+    _, store, exp = ran
+    cfg = exp / "configs" / "config.py"
+    cfg.write_text(cfg.read_text().replace(
+        '"workers": 1', '"workers": 1, "cache_dir": "responses"'))
+    p = ws("run", str(exp), "--force", "run", store=store.root, cwd=tmp_path)
+    assert p.returncode == 0, p.stderr
+    rec = export([exp], tmp_path / "out", store, with_cache=True)
+    assert rec["cache_dirs"] == ["responses"]
+    assert rec["cache_entries"] == 3
+    assert len(list((tmp_path / "out" / "store" / "responses"
+                     ).rglob("*.json"))) == 3
+
+
+def test_release_check_checks_every_experiment(ran, tmp_path):
+    """The first experiment failing does not stop the second being
+    checked: both edited configs are reported."""
+    repo, store, exp = ran
+    exp2 = exp.parent / "e2"
+    assert ws("new", str(exp2), "--code", f"evalcore={repo}@HEAD",
+              "--template", "evalcore", store=store.root,
+              cwd=tmp_path).returncode == 0
+    (exp2 / "tasks.jsonl").write_text((exp / "tasks.jsonl").read_text())
+    assert ws("run", str(exp2), store=store.root, cwd=tmp_path).returncode == 0
+    export([exp, exp2], tmp_path / "out", store)
+    for name in ("e", "e2"):
+        cfg = tmp_path / "out" / "experiments" / name / "configs" / "config.py"
+        cfg.write_text(cfg.read_text().replace('"workers": 1', '"workers": 1, '
+                                               '"limit": 2'))
+    problems = check_release(tmp_path / "out", [CodeSpec(f"evalcore={repo}@HEAD")],
+                             tmp_path / "work")
+    assert {p.split(":")[0] for p in problems} == {"e", "e2"}

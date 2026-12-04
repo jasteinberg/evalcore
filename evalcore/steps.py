@@ -95,7 +95,11 @@ class Step(Protocol):
                  It may return a note on a finished but imperfect output
                  ("2 error rows"): FINISHED.json keeps it and every later
                  plan shows it, so a done step's errors stay visible
-    output_hash  the content hash of what downstream steps read"""
+    output_hash  the content hash of what downstream steps read
+
+    A step may also define release(): run_steps calls it once its config's
+    steps are all planned or run, to drop what it holds in memory (a
+    built Experiment holds a local model's weights)."""
 
     @property
     def kind(self) -> str: ...
@@ -198,7 +202,9 @@ class PlanRow:
 
 def run_steps(exp_dir: Path, store: Store,
               pipelines: Mapping[str, Sequence[Step]], mode: str,
-              force: frozenset[str] = frozenset()) -> list[PlanRow]:
+              force: frozenset[str] = frozenset(),
+              labels: Mapping[str, Mapping[str, str]] | None = None
+              ) -> list[PlanRow]:
     """Plan, link or run every config's steps in order, configs in the
     order of `pipelines`.
 
@@ -216,7 +222,11 @@ def run_steps(exp_dir: Path, store: Store,
 
     The keys found are written to <exp_dir>/steps.json ({config: {step:
     {kind, key}}}) in "link" and "run", so the experiment's tracked text
-    names its outputs and `link` rebuilds the links from the store."""
+    names its outputs and `link` rebuilds the links from the store.
+    `labels` holds, for the configs it names, fields added to each of
+    their step records there (ws run: each resolved config's hash, which
+    export checks against the current configs; a pipeline of config.py's
+    own steps() that is not a config has none)."""
     if mode not in ("dry-run", "link", "run"):
         raise ConfigError(f"mode {mode!r}: dry-run, link or run")
     names = {s.name for steps in pipelines.values() for s in steps}
@@ -287,9 +297,14 @@ def run_steps(exp_dir: Path, store: Store,
                 if mode != "dry-run":
                     link(exp_dir / OUTPUTS / config / step.name, entry)
                     record.setdefault(config, {})[step.name] = {
-                        "kind": step.kind, "key": key}
+                        "kind": step.kind, "key": key,
+                        **(labels or {}).get(config, {})}
             rows.append(PlanRow(config, step.name, step.kind, key, status,
                                 reason))
+        for step in pipelines[config]:
+            release = getattr(step, "release", None)   # optional (Step)
+            if release is not None:
+                release()
     if mode != "dry-run":
         text = json.dumps(record, indent=2, sort_keys=True) + "\n"
         write_atomic(exp_dir / STEPS_JSON, lambda tmp: tmp.write_text(text))
@@ -423,6 +438,9 @@ class _RunStep:
 
     def output_hash(self, out: Path) -> str:
         return _sha256(out / SINK)
+
+    def release(self) -> None:
+        self.owner._built.clear()
 
 
 @dataclass

@@ -116,14 +116,14 @@ class CodeSpec:
             raise ConfigError(f"--code {text!r}: give NAME=REPO@REF")
 
 
-def _packages(tree: Path) -> list[str]:
+def _package_dirs(tree: Path) -> list[Path]:
     """Top-level packages in a worktree: directories at its root, or under
     src/, holding an __init__.py.  The config template (configs/) is not
     one: each experiment imports its own copy under that name."""
     found = []
     for root in (tree, tree / "src"):
         if root.is_dir():
-            found += [d.name for d in sorted(root.iterdir())
+            found += [d for d in sorted(root.iterdir())
                       if (d / "__init__.py").is_file() and d.name != CONFIGS]
     if not found:
         raise ConfigError(f"{tree}: no package (a directory with "
@@ -131,8 +131,14 @@ def _packages(tree: Path) -> list[str]:
     return found
 
 
-def _import_root(tree: Path) -> Path:
-    return tree / "src" if (tree / "src").is_dir() else tree
+def _packages(tree: Path) -> list[str]:
+    return [d.name for d in _package_dirs(tree)]
+
+
+def _import_roots(tree: Path) -> list[Path]:
+    """The directories holding the packages (the root, src/, or both), in
+    that order, each once."""
+    return list(dict.fromkeys(d.parent for d in _package_dirs(tree)))
 
 
 def _pin(spec: CodeSpec, store: Store) -> dict[str, Any]:
@@ -144,8 +150,8 @@ def _pin(spec: CodeSpec, store: Store) -> dict[str, Any]:
     # edit there, with the ref at HEAD, means the working copy (which the
     # user may think they are building) differs from the commit built.
     # Edits elsewhere (a README) cannot change a run.
-    runs = [str(Path(_import_root(spec.repo)).relative_to(spec.repo) / pkg)
-            for pkg in _packages(spec.repo)]
+    runs = [d.relative_to(spec.repo).as_posix()
+            for d in _package_dirs(spec.repo)]
     if (spec.repo / CONFIGS).is_dir():
         runs.append(CONFIGS)
     dirty = _git(spec.repo, "status", "--porcelain", "--", *runs)
@@ -357,7 +363,11 @@ def check_build(exp_dir: Path, store: Store) -> dict[str, Any]:
             raise ConfigError(f"{name}: no worktree {tree}; rebuild")
         if _git(tree, "rev-parse", "HEAD") != c["commit"]:
             raise ConfigError(f"{name}: {tree} is not at {c['commit']}")
-        dirty = _git(tree, "status", "--porcelain", "--untracked-files=no")
+        # untracked files count: a module dropped into a package imports.
+        # Bytecode caches are written by running, so they do not.
+        dirty = "\n".join(
+            ln for ln in _git(tree, "status", "--porcelain").splitlines()
+            if "__pycache__" not in ln and not ln.endswith(".pyc"))
         if dirty:
             raise ConfigError(f"{name}: {tree} has edits:\n{dirty}")
     return build
@@ -384,8 +394,8 @@ def _reexec(exp_dir: Path, store: Store, build: Mapping[str, Any],
     paths: `python -m` puts the working directory ahead of PYTHONPATH, so
     run from inside a checkout of evalcore it would import that checkout
     (check_imports would then refuse)."""
-    roots = [str(_import_root(store.root / c["worktree"]))
-             for _, c in sorted(build["code"].items())]
+    roots = [str(r) for _, c in sorted(build["code"].items())
+             for r in _import_roots(store.root / c["worktree"])]
     env = {**_git_env(), IN_BUILD_ENV: build["build_hash"],
            "PYTHONPATH": os.pathsep.join(
                [*roots, *filter(None, [os.environ.get("PYTHONPATH")])])}
@@ -406,7 +416,8 @@ def run_experiment(exp_dir: Path, store: Store, mode: str,
     resolved = resolve_experiment(exp_dir)
     report = write_resolved(exp_dir, resolved)
     pipelines = experiment_steps(exp_dir, resolved, cache_root=store.root)
-    rows = run_steps(exp_dir, store, pipelines, mode, force)
+    rows = run_steps(exp_dir, store, pipelines, mode, force,
+                     labels={r.name: {"resolved": r.hash} for r in resolved})
     lines = [f"configs: {k} {v}" for k, v in report.items() if v]
     lines.append(format_plan(rows))
     broken = broken_links(exp_dir)

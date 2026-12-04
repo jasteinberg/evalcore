@@ -51,7 +51,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +98,33 @@ def _copy_tracked(exp: Path, dest: Path) -> list[str]:
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(exp / rel, dest / rel)
     return sorted(inputs)
+
+
+def _check_steps_current(exp: Path) -> None:
+    """steps.json must name the outputs of the configs the experiment now
+    has.  `ws run --dry-run` rewrites resolved_configs/ but not steps.json,
+    so after an edited config and only a dry run, steps.json still names
+    the old outputs.  Each step record carries the hash of the resolved
+    config it was made from ("resolved", written by ws run)."""
+    current = {n: p.parent.name.rsplit("-", 1)[1]
+               for n, p in current_configs(exp).items()}
+    steps = json.loads((exp / STEPS_JSON).read_text())
+    stale = []
+    for config, by_step in sorted(steps.items()):
+        for step, s in sorted(by_step.items()):
+            if "resolved" not in s:
+                if config in current:
+                    stale.append(f"{config}/{step} (no resolved hash: "
+                                 f"steps.json predates it)")
+            elif current.get(config) != s["resolved"]:
+                stale.append(f"{config}/{step} (made from {s['resolved']}, "
+                             f"current {current.get(config)})")
+    missing = sorted(set(current) - set(steps))
+    if stale or missing:
+        raise ConfigError(f"{exp.name}: steps.json does not match the current "
+                          f"configs: stale {stale}, no finished step for "
+                          f"{missing}.  Run `ws run` (or `--link` if the "
+                          f"outputs exist) before exporting")
 
 
 def _request_keys(entry: Path) -> tuple[set[str], dict[str, int]]:
@@ -168,10 +195,18 @@ def export(exp_dirs: Sequence[Path], to: Path, store: Store,
     entries: set[str] = set()
     keys: set[str] = set()
     unreadable: dict[str, int] = {}
-    for exp in (e.resolve() for e in exp_dirs):
+    cache_dirs: set[str] = set()
+    exps = [e.resolve() for e in exp_dirs]
+    for exp in exps:                    # every check before anything is copied
+        _check_steps_current(exp)
+    for exp in exps:
         inputs = _copy_tracked(exp, to / "experiments" / exp.name)
         build = json.loads((exp / BUILD_JSON).read_text())
         steps = json.loads((exp / STEPS_JSON).read_text())
+        for cfg_path in current_configs(exp).values():
+            d = json.loads(cfg_path.read_text())["options"]["cache_dir"]
+            if d is not None:
+                cache_dirs.add(d)
         rec: dict[str, Any] = {"build_hash": build["build_hash"],
                                "inputs": inputs, "steps": {}}
         for config, by_step in steps.items():
@@ -195,13 +230,16 @@ def export(exp_dirs: Sequence[Path], to: Path, store: Store,
         record["experiments"][exp.name] = rec
     n_cached = 0
     if with_cache:
-        for k in sorted(keys):
-            src = store.root / "cache" / k[:2] / f"{k}.json"
-            if src.is_file():
-                dst = to / "store" / "cache" / k[:2] / src.name
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dst)
-                n_cached += 1
+        # each config's options.cache_dir, relative to the store (an
+        # absolute one is refused when the config is resolved)
+        for d in sorted(cache_dirs):
+            for k in sorted(keys):
+                src = store.root / d / k[:2] / f"{k}.json"
+                if src.is_file():
+                    dst = to / "store" / d / k[:2] / src.name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, dst)
+                    n_cached += 1
     subs = sorted([(str(store.root), "${EVALCORE_STORE}"),
                    *[(str(e.resolve()), "${EXPERIMENT}") for e in exp_dirs],
                    (str(Path.home()), "~")], key=lambda s: -len(s[0]))
@@ -209,6 +247,7 @@ def export(exp_dirs: Sequence[Path], to: Path, store: Store,
     record["substitutions"] = [rep for _, rep in subs]
     record["cache_entries"] = n_cached
     if with_cache:
+        record["cache_dirs"] = sorted(cache_dirs)
         record["unreadable_lines"] = unreadable
     leaks = _leaks(to)
     if leaks:
@@ -257,51 +296,60 @@ def check_release(export_dir: Path, code: Sequence[CodeSpec], work: Path,
     store = Store((work / "store").resolve())
     problems: list[str] = []
     for name, rec in sorted(record["experiments"].items()):
-        exp = work / "experiments" / name
-        pinned = json.loads((exp / BUILD_JSON).read_text())["code"]
-        given = {c.name: c for c in code}
-        missing = sorted(set(pinned) - set(given))
-        if missing:
-            raise ConfigError(f"{name}: give --code for {missing}")
-        build = rebuild(exp, [given[n] for n in pinned], store)
-        for n, c in build["code"].items():
-            if c["commit"] != pinned[n]["commit"]:
-                problems.append(f"{name}: {n} given at {c['commit'][:12]}, "
-                                f"the export pins {pinned[n]['commit'][:12]}")
-        if problems:
-            continue
-        p = _ws(["run", str(exp), "--dry-run"], store.root)
+        problems += _check_one(name, rec, work / "experiments" / name, code,
+                               store, rerun)
+    return problems
+
+
+def _check_one(name: str, rec: Mapping[str, Any], exp: Path,
+               code: Sequence[CodeSpec], store: Store, rerun: Sequence[str]
+               ) -> list[str]:
+    """The problems of one exported experiment (check_release)."""
+    problems: list[str] = []
+    pinned = json.loads((exp / BUILD_JSON).read_text())["code"]
+    given = {c.name: c for c in code}
+    missing = sorted(set(pinned) - set(given))
+    if missing:
+        raise ConfigError(f"{name}: give --code for {missing}")
+    build = rebuild(exp, [given[n] for n in pinned], store)
+    for n, c in build["code"].items():
+        if c["commit"] != pinned[n]["commit"]:
+            problems.append(f"{name}: {n} given at {c['commit'][:12]}, "
+                            f"the export pins {pinned[n]['commit'][:12]}")
+    if problems:
+        return problems
+    p = _ws(["run", str(exp), "--dry-run"], store.root)
+    if p.returncode != 0:
+        problems.append(f"{name}: dry run failed:\n{p.stderr[-2000:]}")
+        return problems
+    plan = _plan(p.stdout)
+    for config, by_step in rec["steps"].items():
+        for step, s in by_step.items():
+            got = plan.get((config, step))
+            if got is None:
+                problems.append(f"{name}: {config}/{step} not planned")
+            elif got != (s["key"][:16], "done"):
+                problems.append(f"{name}: {config}/{step} is {got}, the "
+                                f"export has ({s['key'][:16]}, done)")
+    mine = sorted({st for by_step in rec["steps"].values()
+                   for st in by_step} & set(rerun))
+    if mine and not problems:
+        argv = ["run", str(exp)]
+        for st in mine:
+            argv += ["--force", st]
+        p = _ws(argv, store.root)
         if p.returncode != 0:
-            problems.append(f"{name}: dry run failed:\n{p.stderr[-2000:]}")
-            continue
-        plan = _plan(p.stdout)
+            problems.append(f"{name}: rerun failed:\n{p.stderr[-2000:]}")
+            return problems
         for config, by_step in rec["steps"].items():
             for step, s in by_step.items():
-                got = plan.get((config, step))
-                if got is None:
-                    problems.append(f"{name}: {config}/{step} not planned")
-                elif got != (s["key"][:16], "done"):
-                    problems.append(f"{name}: {config}/{step} is {got}, the "
-                                    f"export has ({s['key'][:16]}, done)")
-        mine = sorted({st for by_step in rec["steps"].values()
-                       for st in by_step} & set(rerun))
-        if mine and not problems:
-            argv = ["run", str(exp)]
-            for st in mine:
-                argv += ["--force", st]
-            p = _ws(argv, store.root)
-            if p.returncode != 0:
-                problems.append(f"{name}: rerun failed:\n{p.stderr[-2000:]}")
-                continue
-            for config, by_step in rec["steps"].items():
-                for step, s in by_step.items():
-                    if step not in rerun:
-                        continue
-                    fin = json.loads((store.entry(s["kind"], s["key"])
-                                      / FINISHED).read_text())
-                    if fin["output_hash"] != s["output_hash"]:
-                        problems.append(f"{name}: {config}/{step} reran to "
-                                        f"another output")
+                if step not in rerun:
+                    continue
+                fin = json.loads((store.entry(s["kind"], s["key"])
+                                  / FINISHED).read_text())
+                if fin["output_hash"] != s["output_hash"]:
+                    problems.append(f"{name}: {config}/{step} reran to "
+                                    f"another output")
     return problems
 
 

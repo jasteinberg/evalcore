@@ -170,6 +170,43 @@ def test_set_aside_twice_in_one_second_keeps_both(tmp_path, monkeypatch):
             for n in names] == ["first", "second"]
 
 
+def test_each_configs_steps_are_released_before_the_next_config(tmp_path):
+    """release() runs once per step, after its own config's steps and
+    before the next config's, so one config's built state is held at a
+    time."""
+    log: list[str] = []
+
+    @dataclass
+    class Releasing(Writes):
+        config: str = ""
+
+        def run(self, out, upstream):
+            log.append(f"run {self.config}/{self.name}")
+            super().run(out, upstream)
+
+        def release(self):
+            log.append(f"release {self.config}/{self.name}")
+
+    pipes = {c: [Releasing("gen", c, config=c),
+                 Releasing("fit", c + "f", inputs=("gen",), config=c)]
+             for c in ("c1", "c2")}
+    run_steps(tmp_path / "ws", Store(tmp_path / "store"), pipes, "run")
+    assert log == ["run c1/gen", "run c1/fit", "release c1/gen",
+                   "release c1/fit", "run c2/gen", "run c2/fit",
+                   "release c2/gen", "release c2/fit"]
+
+
+def test_labels_go_into_the_named_configs_step_records(tmp_path):
+    ws = tmp_path / "ws"
+    run_steps(ws, Store(tmp_path / "store"),
+              {"c1": list(toy()), "c2": list(toy(b="y"))}, "run",
+              labels={"c1": {"resolved": "abcd1234"}})
+    rec = json.loads((ws / "steps.json").read_text())
+    assert rec["c1"]["gen"]["resolved"] == rec["c1"]["fit"]["resolved"] \
+        == "abcd1234"
+    assert "resolved" not in rec["c2"]["gen"]
+
+
 def test_force_names_must_be_steps(tmp_path):
     with pytest.raises(ConfigError, match=r"no step named \['gne'\]"):
         run_steps(tmp_path, Store(tmp_path), {"c": list(toy())}, "run",
@@ -262,6 +299,13 @@ def cfg(**over) -> dict:
 
 def evalcore_steps(ws: Path, **over) -> list:
     return ExperimentSteps(ws, resolve("a", cfg(**over), ws).config).steps()
+
+
+def test_the_built_experiment_is_released_after_its_config(tmp_path):
+    ws = workspace(tmp_path)
+    owner = ExperimentSteps(ws, resolve("a", cfg(), ws).config)
+    run_steps(ws, Store(tmp_path / "store"), {"a": owner.steps()}, "run")
+    assert owner._built == {}
 
 
 def test_run_key_is_the_json_routes_job_hash(tmp_path):

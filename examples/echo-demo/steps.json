@@ -2,21 +2,25 @@
   "ci80": {
     "analyse": {
       "key": "60c21154a84eefa233489e1f4831c0de",
-      "kind": "evalcore.analyse"
+      "kind": "evalcore.analyse",
+      "resolved": "15766e85"
     },
     "run": {
       "key": "df700e46b1b83d0a4e77a0c5272e9c58",
-      "kind": "evalcore.run"
+      "kind": "evalcore.run",
+      "resolved": "15766e85"
     }
   },
   "ci95": {
     "analyse": {
       "key": "c45578e58c9d836e96def5d3697ecc92",
-      "kind": "evalcore.analyse"
+      "kind": "evalcore.analyse",
+      "resolved": "34d70065"
     },
     "run": {
       "key": "df700e46b1b83d0a4e77a0c5272e9c58",
-      "kind": "evalcore.run"
+      "kind": "evalcore.run",
+      "resolved": "34d70065"
     }
   }
 }

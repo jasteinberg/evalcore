@@ -208,6 +208,18 @@ def test_rebuild_refuses_an_unknown_repo(made):
         rebuild(exp, [CodeSpec(f"other={repo}@HEAD")], store)
 
 
+def test_an_edit_to_a_root_package_blocks_when_src_also_exists(tmp_path):
+    """Packages at the root and in src/: an uncommitted edit to the root
+    package, with the ref at HEAD, is refused like any other."""
+    repo = make_repo(tmp_path / "repos" / "toy",
+                     {"configs/config.py": CONFIG, "configs/__init__.py": "",
+                      "src/other/__init__.py": ""})
+    (repo / "toy" / "x.py").write_text("x = 1\n")
+    with pytest.raises(ConfigError, match="uncommitted changes"):
+        new_experiment(tmp_path / "e", [CodeSpec(f"toy={repo}@HEAD")], "toy",
+                       Store(tmp_path / "store"))
+
+
 # ---- install-configs ---------------------------------------------------------
 
 def test_install_replaces_unedited_files_and_copies_new_ones(made):
@@ -300,6 +312,22 @@ def test_files_gone_from_the_template_are_kept(made):
 
 
 # ---- checks ------------------------------------------------------------------
+
+def test_an_untracked_module_in_the_worktree_is_refused(made):
+    _, store, exp, build = made
+    tree = store.root / build["code"]["toy"]["worktree"]
+    (tree / "toy" / "extra.py").write_text("x = 1\n")
+    with pytest.raises(ConfigError, match=r"has edits:\n\?\? toy/extra.py"):
+        check_build(exp, store)
+
+
+def test_bytecode_caches_in_the_worktree_are_not_edits(made):
+    _, store, exp, build = made
+    tree = store.root / build["code"]["toy"]["worktree"]
+    (tree / "toy" / "__pycache__").mkdir()
+    (tree / "toy" / "__pycache__" / "x.cpython-312.pyc").write_bytes(b"\0")
+    assert check_build(exp, store) == build
+
 
 def test_an_edit_in_the_worktree_is_refused(made):
     _, store, exp, build = made
