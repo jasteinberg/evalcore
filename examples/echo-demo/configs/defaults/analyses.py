@@ -1,5 +1,6 @@
-"""Analysis specs, one class per registered analysis, with the factory's
-defaults.  No `from __future__ import annotations` (see backends.py)."""
+"""The summary analysis spec, with the factory's defaults; any other
+registered analysis is a {"type": ...} dict.
+No `from __future__ import annotations` (see backends.py)."""
 
 from dataclasses import dataclass
 

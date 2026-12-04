@@ -1,5 +1,6 @@
-"""Backend specs, one class per registered backend, with the factory's
-defaults (tests/pipeline/test_template.py pins each against the registry).
+"""Specs for the echo, http and hf backends, with the factory's defaults
+(tests/pipeline/test_template.py pins each against the registry); any
+other registered backend is a {"type": ...} dict.
 
 A field set to None is left out of the resolved config, so it takes the
 factory's default (which is None for every optional field here).

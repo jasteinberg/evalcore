@@ -1,5 +1,6 @@
-"""Task specs, one class per registered task, with the factory's
-defaults.  No `from __future__ import annotations` (see backends.py)."""
+"""Specs for the tasks used most (file, arithmetic), with the factory's
+defaults; any other registered task is a {"type": ...} dict.
+No `from __future__ import annotations` (see backends.py)."""
 
 from dataclasses import dataclass
 
