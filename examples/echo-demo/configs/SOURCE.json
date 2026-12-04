@@ -1,0 +1,12 @@
+{
+  "commit": "513786647a071d9b5e12cd2b333dc67ed59d011a",
+  "files": {
+    "__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "config.py": "7cd36fdf13048a465df4963c72a11de0d6a6ff0ea91ee6a33ddd5cb1ee3e5a64",
+    "defaults/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "defaults/analyses.py": "54e3c5b9036dd3005e1a3ff18e6ff0e9387fb7ba27a9e64ff0094f3da2d21463",
+    "defaults/backends.py": "33f7c1c0d283a05d4e0526e37b73cb143cce2cf8defe6db213d2ec0d06dceb75",
+    "defaults/tasks.py": "0f32c686ebd4c50d63d6ba52c5bcaddf16ca1df5ecc4037e208cbbbfcdfb52b6"
+  },
+  "template": "evalcore"
+}

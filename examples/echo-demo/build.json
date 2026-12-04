@@ -1,0 +1,32 @@
+{
+  "build_hash": "32a2255c73397f2a76c33c4df362eb79",
+  "built_at": "2026-12-04T11:30:15+00:00",
+  "code": {
+    "evalcore": {
+      "commit": "513786647a071d9b5e12cd2b333dc67ed59d011a",
+      "packages": [
+        "evalcore"
+      ],
+      "tree": "099e553d1326b661d6fecbe9ac481a6d7fdd7d72",
+      "worktree": "code/evalcore-513786647a07"
+    }
+  },
+  "distributions": {
+    "contourpy": "1.4.0",
+    "cycler": "0.12.1",
+    "evalcore": "0.1.0",
+    "fonttools": "4.69.1",
+    "kiwisolver": "1.5.1",
+    "matplotlib": "3.11.2",
+    "numpy": "2.5.5",
+    "packaging": "26.4",
+    "pandas": "3.1.2",
+    "pillow": "13.0.0",
+    "pyparsing": "3.3.3",
+    "python-dateutil": "4.0.0",
+    "scipy": "1.18.1",
+    "tzdata": "2026.6"
+  },
+  "history": [],
+  "python": "3.12.12"
+}
