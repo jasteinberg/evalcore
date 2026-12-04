@@ -492,12 +492,8 @@ class Experiment:
             if stage is not None:
                 stage(self, res)
         status, counts = job_status(self.out, self.planned())
-        prov = checkout()
-        res.marker = {"job_hash": res.job_hash, "status": status,
-                      "halted": None, "counts": counts,
-                      "merged_from": n, "shards": shard_status,
-                      "finished_at": utc_now(),
-                      "commit": prov["commit"], "dirty": prov["dirty"]}
+        res.marker = _final_marker(res.job_hash, status, None, counts,
+                                   merged_from=n, shards=shard_status)
         write_marker(self.path("done"), res.marker)
         return res
 
@@ -649,12 +645,9 @@ class Experiment:
             res.marker = prior
             return res
         status, counts = job_status(self.out, self.planned())
-        prov = checkout()
-        res.marker = {"job_hash": res.job_hash,
-                      "status": "halted" if res.halted else status,
-                      "halted": res.halted, "counts": counts,
-                      "finished_at": utc_now(), "commit": prov["commit"],
-                      "dirty": prov["dirty"]}
+        res.marker = _final_marker(res.job_hash,
+                                   "halted" if res.halted else status,
+                                   res.halted, counts)
         write_marker(done, res.marker)
         return res
 
@@ -687,6 +680,17 @@ def job_status(out: Path, planned: Sequence[Unit]
     else:
         status = "complete_with_errors"
     return status, {"planned": len(planned), **dict(sorted(counts.items()))}
+
+
+def _final_marker(job_hash: str | None, status: str, halted: str | None,
+                 counts: Mapping[str, int], **extra: Any) -> dict[str, Any]:
+    """The marker a finished run (or merge) writes: the job, its status and
+    counts, any `extra` fields (a merge's shards), then when it finished and
+    the checkout that ran it."""
+    prov = checkout()
+    return {"job_hash": job_hash, "status": status, "halted": halted,
+            "counts": counts, **extra, "finished_at": utc_now(),
+            "commit": prov["commit"], "dirty": prov["dirty"]}
 
 
 def read_marker(path: Path) -> dict[str, Any] | None:
