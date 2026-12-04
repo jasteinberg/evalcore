@@ -55,23 +55,25 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .build import BUILD_JSON, CONFIGS, IN_BUILD_ENV, CodeSpec, rebuild
+from .build import BUILD_JSON, CONFIGS, IN_BUILD_ENV, STORE_ENV, CodeSpec, rebuild
 from .config import input_files
+from .core.backends.http import API_KEY_ENV
 from .core.records import read_jsonl, utc_now, write_text_atomic
 from .provenance import _git_env
 from .registry import ConfigError
 from .steps import FINISHED, STEPS_JSON, Store
-from .workspace import current_configs
+from .workspace import RESOLVED, current_configs
 
 __all__ = ["check_release", "export"]
 
 EXPORT_JSON = "EXPORT.json"
 TRACKED = (BUILD_JSON, STEPS_JSON, ".gitignore")
-TRACKED_DIRS = (CONFIGS, "resolved_configs")
+TRACKED_DIRS = (CONFIGS, RESOLVED)
 # files beside an output that may name paths; none enters an output hash
 SIDECAR = re.compile(r"(\.run\.json|\.config\.json|\.events\.jsonl|\.done|"
                      r"\.calibration\.json|\.repo\.patch)$")
-KEY_ENVS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY")
+# the providers whose key a model step reads from the environment
+KEY_ENVS = tuple(env for flavour, env in API_KEY_ENV.items() if flavour != "vllm")
 
 
 def _copy_tracked(exp: Path, dest: Path) -> list[str]:
@@ -366,7 +368,7 @@ def add_commands(sub: Any) -> None:
                    metavar="NAME=REPO@REF")
     c.add_argument("--work", required=True, type=Path)
     c.add_argument("--rerun", action="append", default=[], metavar="STEP")
-    e.add_argument("--store", help="store root (else $EVALCORE_STORE)")
+    e.add_argument("--store", help=f"store root (else ${STORE_ENV})")
 
 
 def run_command(a: Any, store: Store | None) -> int:

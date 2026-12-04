@@ -43,7 +43,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -55,6 +54,7 @@ from .core.spec import digest, file_sha256
 from .pipeline import Experiment
 from .provenance import checkout
 from .registry import ConfigError
+from .workspace import NAME, SINK
 
 __all__ = ["Done", "ExperimentSteps", "FunctionStep", "PlanRow",
            "PythonExperiments", "Step", "StepIncomplete", "Store", "run_steps"]
@@ -63,8 +63,6 @@ FINISHED = "FINISHED.json"
 KEY_LEN = 16
 STEPS_JSON = "steps.json"
 OUTPUTS = "outputs"
-SINK = "rows.jsonl"
-_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 class StepIncomplete(RuntimeError):
@@ -125,7 +123,7 @@ class Store:
     root: Path
 
     def entry(self, kind: str, key: str) -> Path:
-        if not _NAME.match(kind):
+        if not NAME.match(kind):
             raise ConfigError(f"step kind {kind!r} is not a file-safe name")
         if len(key) < KEY_LEN:
             raise ConfigError(f"step key {key!r}: shorter than {KEY_LEN}")
@@ -503,7 +501,7 @@ class PythonExperiments:
         k = digest({i: d.output_hash for i, d in sorted(upstream.items())})
         if k not in self._built:
             exps = dict(self.build(upstream))
-            bad = [n for n in exps if not _NAME.match(n)]
+            bad = [n for n in exps if not NAME.match(n)]
             if not exps or bad:
                 raise ConfigError(f"{self.name}: build gave {sorted(exps)}; "
                                   f"names must be file-safe and not none")
