@@ -17,7 +17,7 @@ says what the data can actually resolve.
 ## Quick start
 
 ```bash
-python -m pip install -e ".[http,dev]"     # extras: http, hf, retrieval, dev
+python -m pip install -e ".[http,dev]"     # extras: http, hf, retrieval, ray, dev
 make check                                 # ruff, mypy and pytest, as CI runs them
 ```
 
@@ -31,7 +31,7 @@ exp = Experiment(
     task=log_qa_task(n_traces=20),
     backend=HTTPBackend("anthropic", default_params={"max_tokens": 200}),
     cells=grid({"model": ["claude-haiku-4-5"]}),
-    out="runs/log_qa.jsonl",
+    out="runs/log_qa/",                # a directory: every output of the run goes here
     metric="correct",
     options=RunOptions(prices={"in": 1.0, "out": 5.0}, max_cost=2.0),
 )
@@ -43,24 +43,34 @@ Alternatively from a JSON config file (the format is documented at the top of
 `evalcore/config.py`):
 
 ```bash
-python -m evalcore run experiment.json --dry-run   # plan and cost only
+python -m evalcore run experiment.json --dry-run   # calibrate (a few real calls), plan, cost
 python -m evalcore run experiment.json             # halts above max_cost unless --yes
-python -m evalcore summarize runs/log_qa.jsonl     # what the run did, from its event log
+python -m evalcore run experiment.json --out runs/other/   # the outputs elsewhere
+python -m evalcore summarize runs/log_qa/rows.jsonl   # what the run did, from its event log
 python -m evalcore list                            # every component a config can name, with its keys
 ```
 
-A JSON config names every component by type, with that component's own
+A JSON config names where the outputs go (`out`, a directory; see
+Outputs) and every component by type, with that component's own
 arguments:
 
 ```json
-{"out": "runs/log_qa.jsonl",
+{"out": "runs/log_qa/",
  "task":    {"type": "log_qa", "n_traces": 20},
  "backend": {"type": "http", "flavour": "anthropic",
              "default_params": {"max_tokens": 200}},
  "grid":    {"model": ["claude-haiku-4-5"]},
  "metric":  "correct",
- "options": {"prices": {"in": 1.0, "out": 5.0}, "max_cost": 2.0}}
+ "options": {"prices": {"in": 1.0, "out": 5.0}, "max_cost": 2.0,
+             "attempts": 3}}
 ```
+
+Only `out`, `task`, `backend` and `grid` are required, and a config gives
+only the values that differ from a default. Here `n_traces` replaces
+`log_qa`'s default of 50, `max_cost` and `prices` set a budget the default
+leaves unset, and `attempts` lowers the retries from 5. Every other value
+takes its default, and the run writes every value it used to
+`runs/log_qa/rows.jsonl.config.json` (see Writing a config).
 
 ## Architecture
 
@@ -74,13 +84,10 @@ one beneath it, and the table lists them from the bottom up:
 | `Experiment(task, backend, cells, out).run()` | `pipeline.py` | calibration, the cost check, analysis and the report, around the loop |
 | `from_config("x.json")`, `python -m evalcore run x.json` | `config.py` | the `Experiment` built from JSON |
 
-`Experiment.run()` does not call `execute` by name. It calls the stage
-fields in the order of `Experiment.STAGES`, and the field `execute` holds
-the function `execute_stage` (in `pipeline.py`) by default. That function
-calls `core.runner.execute` with the task's `render` and `score`, the
-`RunOptions`, and the worker count and batch size from calibration. The
-scripts in `examples/` call `execute` directly, so that each step is
-visible. They skip calibration, the cost check and the report.
+`Experiment.run()` calls its stages in order (see The harness loop); the
+execute stage calls `core.runner.execute`. The scripts in `examples/` call
+`execute` directly, so each step is visible, and skip calibration, the
+cost check and the report.
 
 ### LLM evals
 
@@ -167,6 +174,40 @@ attrition.
 
 ### Configs and defaults
 
+#### Writing a config
+
+A config holds the four required keys and only the values that differ
+from a default. Everything left out takes its default, and the run writes
+every value it used to its resolved config.
+
+1. The required keys. This config runs offline (the echo backend):
+
+   ```json
+   {"out": "runs/demo/",
+    "task": {"type": "log_qa"},
+    "backend": {"type": "echo"},
+    "grid": {"model": ["echo"]}}
+   ```
+
+2. `python -m evalcore list task` prints each task's arguments with their
+   defaults, `log_qa(n_traces=50, fmt='log', ..., seed=0, ...)`. Add only
+   the arguments to change, and `metric` for a bootstrap summary of a
+   score column:
+
+   ```json
+   "task": {"type": "log_qa", "n_traces": 20},
+   "metric": "correct"
+   ```
+
+3. The run's options (`RunOptions`: workers, attempts, cache, cost limit,
+   ...) work the same way: `"options": {"attempts": 3}` changes the retry
+   count from 5 and leaves every other option at its default.
+
+4. `python -m evalcore run demo.json --dry-run` builds the experiment and
+   plans it. After a run, `runs/demo/rows.jsonl.config.json` is the
+   resolved config: every key, given or defaulted (see The resolved
+   config).
+
 #### Config structure
 
 A config is a JSON object describing one experiment. Its four required
@@ -231,11 +272,8 @@ not set from the config at all: they are context that the experiment
 supplies, such as the corpus a retriever searches, and a spec that tries
 to set one is refused.
 
-Configs written in Python (see Configs written in Python, below) follow
-the same rules. Each component there is a dataclass mirroring its
-factory, a required argument appears as `REQUIRED` and is refused by its
-dotted path if left unset, and a field left `None` is dropped so that the
-factory's own default applies.
+Configs written in Python (see Configs written in Python) are built
+through the same registry and follow the same rules.
 
 #### The built-in tasks
 
@@ -244,7 +282,7 @@ function in `tasks/`:
 
 | config `type` | function | module |
 |---|---|---|
-| `file` | `Task.from_file`: a JSONL task file, with an optional field `mapping` | `tasks/base.py` |
+| `file` | `Task.from_file`: a JSONL task file (`path`; optional `name`, `mapping`, `corpus`) | `tasks/base.py` |
 | `arithmetic` | `arithmetic_task` | `tasks/arithmetic.py` |
 | `log_qa` | `log_qa_task` | `tasks/log_qa.py` |
 | `search_qa` | `search_qa` | `tasks/search_qa.py` |
@@ -417,76 +455,6 @@ these end to end with nothing to download.
            ──► curves / retrieval metrics / paired comparisons ──► run.json
 ```
 
-The same loop by file. Each box names the function or class that does the step, and each frame the module that holds it:
-
-```mermaid
-flowchart TD
-  subgraph PIPE["pipeline.py"]
-    XS["execute_stage"]
-    AS["analyse_stage"]
-    RS["report_stage → run.json"]
-  end
-  subgraph SPEC["core/spec.py"]
-    UN["grid × items → units()"]
-  end
-  subgraph TASK["tasks/base.py"]
-    TR["Task.render(unit) → Request"]
-    TS["Task.score(unit, response)"]
-  end
-  subgraph RUN["core/runner.py"]
-    EX["execute() → Runner"]
-    PL["_plan: rendered, request_key;<br/>done / stale / errored / new"]
-    BA["_batch: one batch of units to do"]
-    CA["_call: refusal, cache, backend"]
-    RO["_row: status, then score (ok rows only)"]
-  end
-  subgraph BASE["core/backends/base.py"]
-    RK["request_key(req, repeat, backend)"]
-    RT["with_retries / batch_with_retries"]
-  end
-  subgraph IMPL["core/backends/: http.py, hf.py + probe.py; core/agent.py; core/search/"]
-    BE["Backend.complete / complete_batch"]
-  end
-  subgraph CACHE["core/backends/cache.py"]
-    CG["Cache.get / Cache.put"]
-  end
-  subgraph REC["core/records.py"]
-    SS["SinkState: the sink read once"]
-    AP["append_plan: manifest, before any call"]
-    AR["ArrayStore.put: .npz sidecar"]
-    SL["SinkLog.write: one row, one write(2)"]
-    TF["to_frame"]
-  end
-  subgraph EVT["core/events.py"]
-    EL["EventLog.emit: run_start, unit, retry, run_end"]
-  end
-  subgraph EVAL["evaluation/ via analyses.py"]
-    AT["attrition.py: attrition(df, by, manifest)"]
-    SU["stats.py: summarize → cluster_bootstrap"]
-  end
-
-  XS --> UN --> EX
-  EX --> PL
-  SS --> PL
-  PL --> TR
-  PL --> RK
-  PL --> AP --> BA
-  BA --> CA
-  CA --> CG
-  CA -- miss --> RT --> BE
-  BE -- arrays --> AR
-  BE -- response --> CG
-  CA --> RO --> TS
-  RO --> SL
-  BA --> EL
-  SL --> TF
-  XS --> AS
-  TF --> AS
-  AS --> AT
-  AS --> SU
-  AS --> RS
-```
-
 The `Experiment` in `pipeline.py` wraps this loop in five stages, each a
 plain function `stage(exp, res) -> None` that can be replaced, or switched
 off with `None`:
@@ -568,10 +536,11 @@ locally.
 | `config.py` | an `Experiment` from JSON, built through the registry |
 | `workspace.py` | configs written in Python: `to_dict`, `from_dict`, `REQUIRED`, `resolve`, the resolved-config directories and their index |
 | `steps.py` | the step contract, the store, `run_steps`. evalcore's run and analyse steps, `PythonExperiments`, `FunctionStep` |
-| `build.py` | `ws new`, `rebuild`, `install-configs`, `run`: experiment directories that pin their code as git worktrees |
-| `export.py` | `ws export` and `ws check-release` |
-| `__main__.py` | the command line: `run`, `merge`, `summarize`, `list`, `ws` |
-
+| `build.py` | experiment directories that pin their code as git worktrees: new, rebuild, install-configs, run |
+| `export.py` | export of finished experiments, and the release check |
+| `provenance.py` | the commit, source digest, uncommitted patch and installed versions a result records |
+| `__main__.py` | the command line: `run`, `merge`, `summarize`, `list`, and `ws` (new, rebuild, install-configs, run, export, check-release) |
+| `ray_shards.py` | `run_on_ray`: shards over a pool of Ray actors, then the merge |
 | `testing.py` | `assert_same`: two results that must agree, compared with a stated tolerance. The golden snapshots use it |
 
 ## Extension points
@@ -586,7 +555,7 @@ small interface at each point and checks it.
 | activation capture | `Probe.identity`, `hooks`, `collect` | hooks see the padded batch (only the uncached tail under `prefix_cache`). `collect` returns one dict per request. Arrays go to sidecars |
 | a task | `Task(name, items, render, score)`, or a JSONL file | `Task.from_file(path, mapping=...)` for a foreign format |
 | a grader | `@grader("name")` in `tasks/graders.py` | raise `ParseFailure` when the answer cannot be read. `"abstain": true` in a spec adds the abstained outcome to any grader |
-| a tool | `Tool(name, description, parameters, fn)`, or `uses_context=True` and `fn(arguments, ctx)` for a tool that needs the unit's item or repeat | `ToolInputError` goes back to the model. `ToolUnavailable` ends the episode as `tool_error`. A context tool's cached results are keyed on the item and repeat |
+| a tool | `Tool(name, description, parameters, fn)` (optional `version`; `uses_sandbox=True` for a `DockerSandbox` tool), or `uses_context=True` and `fn(arguments, ctx)` for a tool that needs the unit's item or repeat | `ToolInputError` goes back to the model. `ToolUnavailable` ends the episode as `tool_error`. A context tool's cached results are keyed on the item and repeat |
 | embeddings | `Embedder.identity` and `_embed` | the vector cache comes with it |
 | a vector index | `Index.identity`, `build`, `search` | set `exact = False` and the recall cost is measured |
 | a retriever | `identity` and `retrieve(queries, k, repeat=0)` | runs through the harness via `RetrieverBackend`, which passes each unit's repeat index. A deterministic retriever ignores it |
@@ -596,9 +565,8 @@ small interface at each point and checks it.
 
 ### Your components in a config
 
-Anything above can be named in a JSON config once it is registered. The
-factory's signature is the schema: keys it does not take are refused by
-name, and parameters without a default are required.
+Anything above can be named in a JSON config once it is registered (see
+Building components from specs for how a spec is checked):
 
 ```python
 # my_plugin.py
@@ -621,11 +589,65 @@ def worst_items(metric: str, n: int = 20):
 ```
 
 The kinds are `task`, `backend`, `score`, `retriever`, `embedder`, `index`,
-`pair_scorer`, `analysis` and `stage`. A factory that needs something from
-the experiment declares it as a keyword-only parameter (`*, docs` for a
-retriever's corpus, `*, task` for a scorer). The experiment supplies it,
-and a config cannot override it.
+`pair_scorer`, `analysis` and `stage`. Context the experiment supplies is
+a keyword-only parameter (`*, docs` for a retriever's corpus, `*, task`
+for a scorer).
+
 ## Writing a probe
+
+A probe reads or changes a local model's internal activations during the
+forward passes of a run. What it returns is stored with the row (arrays in
+an `.npz` sidecar named by the row's `meta_arrays`), and its `identity()`
+enters the request key, so a changed probe is never served an old
+response. The kinds one writes:
+
+| kind | the hook | returns per row |
+|---|---|---|
+| capture | reads a module's output: the residual stream after a block, an attention pattern, an MLP output, at chosen positions | the activations |
+| steering | adds `alpha * v` to a module's output at the read position | the response under the intervention, optionally the activations before it |
+| patching, ablation | replaces a module's output at chosen positions with activations from another prompt, zeros or a mean | the response under the replacement |
+| readout without hooks | none: `FunctionProbe(fn)` reads `hidden_states`, attentions or logits from the model output | what `fn` returns |
+
+A capture probe for candidate scoring, reading the output of block
+`layer` at the last prompt token:
+
+<!-- probe example -->
+```python
+import torch
+from evalcore import HFBackend, Probe
+
+class ResidAtRead(Probe):
+    """The output of block `layer` at the read position (the last prompt
+    token), for candidate scoring."""
+
+    def __init__(self, layer: int) -> None:
+        self.layer = layer
+
+    def identity(self) -> dict:
+        return {"probe": "resid_at_read", "layer": self.layer}
+
+    def hooks(self) -> dict:
+        return {f"model.layers.{self.layer}": self._read}
+
+    def start(self, enc, reqs) -> None:
+        # full-prompt position -> hook index (see the table below)
+        self.read = [p - n for p, n in zip(enc["last"], enc["n_prefix_reused"],
+                                           strict=True)]
+
+    def _read(self, name, module, args, out):
+        h = out[0] if isinstance(out, tuple) else out     # (batch, seq, width)
+        self.h = h[torch.arange(h.shape[0]), self.read].detach()
+
+    def collect(self, out, enc, reqs) -> list[dict]:
+        return [{"resid": self.h[k].float().numpy()} for k in range(len(reqs))]
+
+backend = HFBackend(model, tokenizer, probe=ResidAtRead(layer=12))
+```
+
+`load_arrays(out, row["meta_arrays"])["resid"]` reads a row's vector back.
+`tests/test_readme_probe.py` runs this block and compares it with the
+model's own `hidden_states[layer + 1]`. `examples/probe_example.py` is a
+steering probe swept over `alpha`.
 
 A `Probe` runs around every forward pass of `HFBackend`: `start(enc,
 reqs)` before it, `hooks()` installed for its duration, `collect(out, enc,
@@ -699,6 +721,26 @@ $$
 At $\rho \to 1$, ten paraphrases of one question buy you one question. At
 $\rho \to 0$ they buy ten. `summarize()` prints `n_eff` beside `n_rows` for
 exactly this reason.
+
+**Example: repeats.** The worked example (`examples/echo-demo`) asks each
+of 20 items twice (`"repeats": 2`): $k = 20$ clusters of $m = 2$ rows. The
+echo backend is deterministic, so both rows of an item agree and
+$\rho = 1$: $\mathrm{DEFF} = 1 + (2-1) \cdot 1 = 2$ and
+$n_{\text{eff}} = 40/2 = 20$. Its `summary.csv` reports `n_rows` 40,
+`n_clusters` 20, `rho` 1.0, `deff` 2.0, `n_eff` 20.0: the second repeat
+adds no information. Repeats of a model sampled at temperature above zero
+have $\rho < 1$ and add some.
+
+**Example: paraphrases.** In a task file, a variant names its source item
+in `cluster`, and the two resample together:
+
+```json
+{"id": "q1", "prompt": "How many spans failed?", "gold": 2, "grader": "numeric"}
+{"id": "q1-p1", "cluster": "q1", "prompt": "Count the failed spans.", "gold": 2, "grader": "numeric"}
+```
+
+A judge run does the same automatically: `judge_items` puts each judged
+answer in its source item's cluster.
 
 Coverage of a nominal 95% interval, simulated ($m = 6$ rows per cluster,
 $\rho = 0.6$, $\mathrm{DEFF} = 4$; at $k = 40$, $N = 240$ rows and
@@ -891,9 +933,10 @@ above, so no row depends on Ray.
 
 A unit belongs to shard `sha256(unit_id) mod n`, so every process computes
 the same partition on its own, and a resumed shard picks up exactly its own
-units. Each shard writes its own sink, calibration and report at
-`runs/x.shard03-of-16.jsonl`, because appends to one shared file are not
-atomic on a network file system. The cache (`options.cache_dir`) can be
+units. Each shard writes its own sink, manifest, events, report and
+marker at `runs/x/rows.shard03-of-16.jsonl` (for `out="runs/x/"`), because appends to one shared file
+are not atomic on a network file system. The calibration is shared, beside
+the unsharded `out`. The cache (`options.cache_dir`) can be
 shared. A shard runs no analysis, since its tables would describe a fraction
 of the sweep. `merge` writes the shards' rows and the whole plan to `out`,
 then analyses and reports it as an unsharded run would. Every shard's
@@ -913,25 +956,30 @@ same for a bare run.
 
 ## Outputs
 
-For `out="runs/x.jsonl"`:
+`out` names a directory (`out="runs/x/"`) or the sink itself
+(`out="runs/x/rows.jsonl"`, any path ending in `.jsonl`). The two are the
+same run: a directory's sink is `rows.jsonl` inside it, the layout of a
+store entry. Every output is a file beside the sink, named after it.
+`--out` on `run` and `merge` replaces the config's `out`, and the resolved
+config records the value used. For `out="runs/x/"`:
 
 | file | contents |
 |---|---|
-| `runs/x.jsonl` | one row per attempt (append-only) |
-| `runs/x.jsonl.manifest.jsonl` | every planned unit, written before the first call |
-| `runs/x.jsonl.events.jsonl` | run start and end, each unit, each retry |
-| `runs/x.jsonl.arrays/` | `.npz` sidecars from probes (or under the cache dir, if there is one) |
-| `runs/x.jsonl.calibration.json` | the calibration, reused while fresh |
-| `runs/x.jsonl.analysis/*.csv` | attrition and summary tables |
-| `runs/x.jsonl.run.json` | the report, with the provenance: the commit, a digest of the package source, installed package versions, the command line |
-| `runs/x.jsonl.config.json` | the resolved config: every default written out, nested specs included, and the sha256 of each input file. It is a config, and rebuilds the same job |
-| `runs/x.jsonl.script.py` | for an experiment built in a script, a copy of the script |
-| `runs/x.jsonl.repo.patch` | when the checkout had uncommitted changes, the package's diff against the commit, new files included |
-| `runs/x.jsonl.done` | the job hash and its status (running or complete). On resume a complete job skips its model calls and only re-analyses |
-| `runs/x.jsonl.shards.json` | written by `merge`: which shards the sink was combined from |
+| `runs/x/rows.jsonl` | one row per attempt (append-only) |
+| `runs/x/rows.jsonl.manifest.jsonl` | every planned unit, written before the first call |
+| `runs/x/rows.jsonl.events.jsonl` | run start and end, each unit, each retry, re-scores and refused units |
+| `runs/x/rows.jsonl.arrays/` | `.npz` sidecars from probes (or under the cache dir, if there is one) |
+| `runs/x/rows.jsonl.calibration.json` | the calibration, reused while fresh |
+| `runs/x/rows.jsonl.analysis/*.csv` | attrition and summary tables |
+| `runs/x/rows.jsonl.run.json` | the report, with the provenance: the commit, a digest of the package source, installed package versions, the command line |
+| `runs/x/rows.jsonl.config.json` | the resolved config: every default written out, nested specs included, and the sha256 of each input file. It is a config, and rebuilds the same job |
+| `runs/x/rows.jsonl.script.py` | for an experiment built in a script, a copy of the script |
+| `runs/x/rows.jsonl.repo.patch` | when the checkout had uncommitted changes, the package's diff against the commit, new files included |
+| `runs/x/rows.jsonl.done` | the job hash, status (`running`, `complete`, `complete_with_errors`, `incomplete`, `halted`), row counts, commit and dirty flag. On resume a complete job skips its model calls and only re-analyses |
+| `runs/x/rows.jsonl.shards.json` | written by `merge`: which shards the sink was combined from |
 
 To get the code of a run back: `git checkout <commit>`, then from the repo
-root `git apply --directory=<package_dir> runs/x.jsonl.repo.patch` (both are
+root `git apply --directory=<package_dir> runs/x/rows.jsonl.repo.patch` (both are
 in `run.json`). The result hashes to the recorded `source_digest`, which also
 identifies the code of a vendored copy with no git.
 
@@ -942,6 +990,29 @@ the code it runs, its configs written in Python, and links to its
 outputs. The outputs live once, in a store shared by every experiment.
 `python -m evalcore ws` makes and runs these directories.
 
+### With a directory or without
+
+A config is one job: one task, one backend, one grid, and any number of
+analyses of its rows. `python -m evalcore run x.json` and
+`Experiment.run()` run one job into the outputs `out` names, with no
+directory, no store and no commit required.
+
+| | one job (`run`, `Experiment.run()`) | experiment directory (`ws`) |
+|---|---|---|
+| unit | one config | any number of configs, and steps between them |
+| outputs | at `out` | in the store, keyed by content, linked from `outputs/` |
+| reuse | the response cache; a complete job re-analyses without a model call | any step whose key is unchanged, across configs and experiments |
+| code | recorded after the fact: commit, source digest, patch of uncommitted changes | pinned before the run: a worktree at a commit, refused if edited |
+| needs | nothing | a store and a clean commit of the code |
+
+Run one job without a directory while developing a task, a backend or an
+analysis. Use a directory when configs share outputs (two analyses of one
+run, a judge over several runs), when a step reads another step's output,
+or for a result to be quoted or published, which `ws export` and
+`ws check-release` then check. Editing a config in a directory and running
+again writes its new resolved config beside the old ones and reruns only
+the steps whose keys changed.
+
 ```
 experiments/<id>/                 tracked, in a (private) experiments repo
   build.json                      per code repo: commit, tree, worktree, packages;
@@ -951,7 +1022,8 @@ experiments/<id>/                 tracked, in a (private) experiments repo
   configs/defaults/               component classes copied from a template
   configs/SOURCE.json             the template's commit, sha256 of each copied file
   resolved_configs/<name>-<hash8>/config.json, index.json
-  steps.json                      per config and step: the key it produced
+  steps.json                      per config and step: the key it produced and
+                                  the resolved config's hash
   code/<repo>     -> <store>/code/<repo>-<commit12>         (gitignored)
   outputs/<config>/<step> -> <store>/steps/<kind>-<key16>   (gitignored)
 
@@ -966,10 +1038,12 @@ Tracked files name the store's contents by relative path only, so
 
 ### A worked example
 
-An experiment that runs offline. The echo backend returns the prompt
-reversed, so it answers "Say 3" with "3 yaS", which the numeric grader
-reads as 3 (correct), and "What is 3+1?" with "?1+3 si tahW", which it
-reads as 1 (wrong). Of the 20 items, 10 are correct by construction. Two
+An experiment that runs offline; `examples/echo-demo/` is this directory
+as committed after the steps below (its first commit is the directory as
+`ws new` leaves it). The echo backend returns the prompt reversed, so it
+answers "Say 3" with "3 yaS", which the numeric grader reads as 3
+(correct), and "What is 3+1?" with "?1+3 si tahW", which it reads as 3,
+its last number (wrong: the gold is 4). Of the 20 items, 10 are correct by construction. Two
 configs ask for a 95% and an 80% interval on the same job.
 
 ```bash
@@ -977,7 +1051,7 @@ export EVALCORE_STORE=~/experiment-store         # outside every repo
 cd ~/my-experiments                              # a git repo for experiments
 python -m evalcore ws new experiments/echo-demo \
     --code evalcore=$HOME/src/evalcore@main --template evalcore
-# built experiments/echo-demo: e3f4e713d77319e7b7ea5f19ea017d28
+# built experiments/echo-demo: <build hash of the commit, Python and installed versions>
 ```
 
 `ws new` pins the commit `main` points to, as a worktree in the store, and
@@ -1049,24 +1123,8 @@ ci95                     analyse      c45578e58c9d836e ran     no output
 ```
 
 `ci95`'s run is done by the time the runner reaches it: `ci80` made it.
-The store now holds one run and two analyses, and the experiment links to
-them:
-
-```
-experiments/echo-demo/
-  build.json                pins evalcore at main's commit
-  configs/config.py         the file above (configs/defaults/: the template's)
-  tasks.jsonl
-  resolved_configs/ci80-15766e85/config.json
-  resolved_configs/ci95-34d70065/config.json
-  resolved_configs/index.json
-  steps.json
-  code/evalcore        -> <store>/code/evalcore-<commit12>
-  outputs/ci80/run     -> <store>/steps/evalcore.run-df700e46b1b83d0a
-  outputs/ci95/run     -> <store>/steps/evalcore.run-df700e46b1b83d0a
-  outputs/ci80/analyse -> <store>/steps/evalcore.analyse-60c21154a84eefa2
-  outputs/ci95/analyse -> <store>/steps/evalcore.analyse-c45578e58c9d836e
-```
+The store now holds one run and two analyses, and `outputs/<config>/<step>`
+links to them. The tracked files are those of `examples/echo-demo/`.
 
 The resolved config names the task file as given and records its content:
 
@@ -1078,7 +1136,7 @@ The resolved config names the task file as given and records its content:
 ```
 
 `outputs/<config>/analyse/rows.jsonl.analysis/summary.csv` holds each
-interval. Both are over 20 clusters (40 rows, two repeats per item):
+interval, over 20 clusters (40 rows, two repeats per item):
 
 | config | point | 95% / 80% interval | n_clusters | n_rows |
 |---|---|---|---|---|
@@ -1109,14 +1167,15 @@ gitignored, and `ws run --link` rebuilds them from the store.
 
 `configs()` returns `{name: config}`. A config is what `from_config` reads,
 without `"out"`: the store entry decides where a run writes. Components are
-the classes in `configs/defaults/` (one per registered component, with the
-factory's defaults, pinned against `registry.schema` by a test) or plain
-`{"type": ...}` dicts. A field left `REQUIRED` is refused by its dotted
+the classes in `configs/defaults/` (`FileTask`, `Arithmetic`, `Echo`,
+`HTTP`, `HF`, `Summary`, each with its factory's defaults, pinned against
+`registry.schema` by a test) or plain `{"type": ...}` dicts for any other
+registered component. A field left `REQUIRED` is refused by its dotted
 path, for example `example.task.path is REQUIRED`. Every config is built
 through `from_config`, so the Python route and the JSON route give the same
-resolved config. It is written as canonical JSON (sorted keys, indent 2)
-to `resolved_configs/<name>-<hash8>/config.json`, where `hash8` is the
-first 8 hex digits of the blake2b digest of the canonical JSON. The index
+resolved config. It is written with sorted keys and indent 2 to
+`resolved_configs/<name>-<hash8>/config.json`, where `hash8` is the first
+8 hex digits of its `digest` (blake2b of the compact canonical JSON). The index
 keeps each name's earlier hashes. A resolved file that no longer matches
 its content is refused as edited by hand.
 
@@ -1148,8 +1207,9 @@ entry without one is an unfinished run, and the next run resumes it by
 unit id. A run that finishes with error rows is done, and its
 `FINISHED.json` keeps a note naming the error rows, which every later plan
 prints. `--force STEP` reruns a step in an empty entry, keeps the previous
-one as `<entry>.replaced-<time>`, and the cache serves every row that was
-ok.
+one as `<entry>.replaced-<time>` (`-<n>` added if that name is taken), and
+the cache serves every row that was ok. An entry several configs share
+reruns once per invocation, by the first config that names the step.
 
 An input `"c/s"` reads step `s` of config `c`, for example a judge panel
 over the runs of several conditions. A `config.py` that defines
@@ -1167,13 +1227,16 @@ python -m evalcore ws new experiments/e1 --code evalcore=../evalcore@main \
 python -m evalcore ws run experiments/e1 --dry-run     # keys and status, no call
 python -m evalcore ws run experiments/e1               # run what is not done
 python -m evalcore ws run experiments/e1 --link        # link finished outputs only
+python -m evalcore ws run experiments/e1 --force analyse    # rerun a step
 python -m evalcore ws rebuild experiments/e1 --code evalcore=../evalcore@<ref>
 python -m evalcore ws install-configs experiments/e1 [--force]
+python -m evalcore ws new experiments/e2 --from experiments/e1 --code ... --template evalcore
 ```
 
-`ws new` pins each `--code` repo's commit as a git worktree in the store,
-copies the template's `configs/`, and refuses a ref that is the HEAD of a
-tree with uncommitted changes. `ws run` refuses a worktree that is not
+`ws new` pins each `--code` repo's commit as a git worktree in the store
+and copies the template's `configs/` (or, with `--from`, another
+experiment's). It refuses a ref that is the HEAD of a tree with
+uncommitted changes in its packages or `configs/`. `ws run` refuses a worktree that is not
 clean at its commit. It then runs itself again in a fresh process, in the
 experiment directory, with the worktrees first on `PYTHONPATH`, and refuses
 to go on unless every package of the build imports from its worktree. An
@@ -1181,12 +1244,19 @@ editable install of the same package would otherwise be imported
 silently. `ws rebuild` re-pins repos and moves the previous build into
 `build.json`'s history. Rebuilding reruns nothing by itself.
 
-`ws install-configs` brings `configs/` up to the build's template. A file
-the experiment never edited is replaced. A file it edited is refused, and
-nothing is installed, unless `--force` is given. `--force` requires the
-experiment directory to be committed, so the overwritten copy stays in
-git history. `config.py` is the experiment's own and is replaced only with
-`--force`.
+`ws install-configs` brings `configs/` up to the build's template and
+records the new template in `SOURCE.json`. Per file:
+
+| the template since the copy | the experiment's copy | result |
+|---|---|---|
+| unchanged | edited or not | kept (`edited_here` if edited) |
+| changed | not edited (not `config.py`) | replaced |
+| changed | edited, or `config.py` | refused, nothing installed, unless `--force` |
+| new file | - | copied |
+| removed | - | kept |
+
+`--force` requires the experiment directory to be committed, so the
+overwritten copy stays in git history.
 
 ### Publishing
 
@@ -1196,15 +1266,20 @@ python -m evalcore ws check-release release/ --code evalcore=<public clone>@<com
     --work /tmp/check --rerun analyse
 ```
 
-`ws export` copies each experiment's tracked text and input files, every
+`ws export` refuses an experiment whose `steps.json` was made from other
+configs than its current ones (an edited config that was only dry-run). It
+copies each experiment's tracked text and input files, every
 store entry its `steps.json` names (with their relative links), and with
-`--with-cache` the cached response of every exported row. Machine paths
-occur only in sidecars (`run.json`, `config.json`, event logs), never in
-what an output hash covers. The export rewrites the store root to
+`--with-cache` the cached response of every exported row, from each
+config's `options.cache_dir`. Machine paths
+occur only in sidecars (`run.json`, `config.json`, event logs, the marker,
+calibration and patch), never in what an output hash covers. The export rewrites the store root to
 `${EVALCORE_STORE}`, each experiment directory to `${EXPERIMENT}` and the
 home directory to `~`, then refuses, writing no `EXPORT.json`, if a home
 path or the user name remains in any file. `EXPORT.json` records every
-step's kind, key and output hash.
+step's kind, key and output hash, each experiment's build hash and inputs,
+the substitutions made, and with `--with-cache` the number of cache entries
+and the rows lines that did not parse (a run killed and resumed leaves one).
 
 `ws check-release` repeats what a reader does: it copies the export to an
 empty directory, rebuilds each experiment from the given repos (refusing a
