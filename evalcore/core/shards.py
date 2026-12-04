@@ -50,6 +50,7 @@ from .records import (
     write_atomic,
     write_text_atomic,
 )
+from .spec import file_sha256
 
 
 def check_shard(shard: tuple[int, int]) -> tuple[int, int]:
@@ -173,7 +174,7 @@ def combine_shards(out: str | Path, n: int) -> Path:
             f"first: merging would overwrite rows that exist only there")
     if out.exists():
         wrote = json.loads(mark.read_text())["sha256"]
-        if wrote != hashlib.sha256(out.read_bytes()).hexdigest():
+        if wrote != file_sha256(out):
             raise FileExistsError(
                 f"{str(out)!r} changed since it was merged (a run added rows "
                 f"to it). Move it away first: merging would overwrite rows "

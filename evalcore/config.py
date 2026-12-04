@@ -74,7 +74,6 @@ built-ins (see registry.py).  A retriever backend needs a score: give
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import importlib.util
 import json
@@ -111,7 +110,7 @@ from .core.search import (
     gold_by_item,
     gold_search_tool,
 )
-from .core.spec import grid
+from .core.spec import file_sha256, grid
 from .core.tools import Tool
 from .evaluation.retrieval import score_ranked
 from .pipeline import Experiment, RunOptions, Stage
@@ -465,10 +464,6 @@ def _inputs_beside(cfg: dict[str, Any], base: Path) -> None:
             task[key] = str((base / task[key]).resolve())
 
 
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def input_files(cfg: Mapping[str, Any]) -> dict[str, str]:
     """{location: path as the config gives it} of every file a config
     reads: a file task's path and corpus, and each .py plugin."""
@@ -489,7 +484,7 @@ def _input_digests(resolved: Mapping[str, Any]) -> dict[str, str]:
     task paths are already absolute when the config had a base, and its
     plugin paths always are; a relative one is relative to the working
     directory, where the build read it."""
-    return {loc: _sha256(Path(path)) for loc, path in
+    return {loc: file_sha256(Path(path)) for loc, path in
             sorted(input_files(resolved).items())}
 
 

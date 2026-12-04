@@ -51,7 +51,7 @@ from .core.records import (
 )
 from .core.runner import Plan, execute, plan, rendered
 from .core.shards import check_shard, combine_shards, shard_of, shard_path
-from .core.spec import Cell, Unit, digest
+from .core.spec import Cell, Unit, digest, file_sha256
 from .tasks.base import Task
 
 __all__ = ["Experiment", "Results", "RunOptions", "Stage", "job_status",
@@ -751,7 +751,7 @@ def _script() -> dict[str, Any] | None:
             is not None or not Path(path).is_file()):
         return {"path": None, "argv": list(sys.argv)}
     return {"path": str(Path(path).resolve()), "argv": list(sys.argv),
-            "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+            "sha256": file_sha256(Path(path))}
 
 
 PACKAGE = Path(__file__).resolve().parent
