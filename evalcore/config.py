@@ -110,7 +110,7 @@ from .core.search import (
     gold_by_item,
     gold_search_tool,
 )
-from .core.spec import file_sha256, grid
+from .core.spec import Item, file_sha256, grid
 from .core.tools import Tool
 from .evaluation.retrieval import score_ranked
 from .pipeline import Experiment, RunOptions, Stage
@@ -259,12 +259,18 @@ def _graded(default: str | Mapping[str, Any] | None = None) -> Any:
 @register("score", "ranked")
 def _ranked(ks: Sequence[int], *, task: TaskSpec) -> Any:
     """recall@k, hit@k, nDCG@k for k in ks, and RR, against gold_docs."""
-    missing = [it.item_id for it in task.task.items
-               if "gold_docs" not in it.payload]
-    if missing:
-        raise ConfigError(f"score: {len(missing)} item(s) have no 'gold_docs' "
-                          f"(e.g. {missing[0]!r}), and ranked scoring needs them")
+    _require_gold_docs(task.task.items, "score",
+                       ", and ranked scoring needs them")
     return score_ranked(ks=ks)
+
+
+def _require_gold_docs(items: Sequence[Item], where: str,
+                       why: str = "") -> None:
+    """Refuse items without `gold_docs`, naming the count and the first."""
+    missing = [it.item_id for it in items if "gold_docs" not in it.payload]
+    if missing:
+        raise ConfigError(f"{where}: {len(missing)} item(s) have no "
+                          f"'gold_docs' (e.g. {missing[0]!r}){why}")
 
 
 register("score", "teacher_forced")(lambda: score_teacher_forced)
@@ -583,11 +589,7 @@ def _build(cfg: dict[str, Any], base: Path | None) -> Experiment:
         r = build("retriever", search["retriever"], "search.retriever",
                   docs=ts.docs)
         if "control" in search:
-            missing = [it.item_id for it in task.items
-                       if "gold_docs" not in it.payload]
-            if missing:
-                raise ConfigError(f"search.control: {len(missing)} item(s) have "
-                                  f"no 'gold_docs' (e.g. {missing[0]!r})")
+            _require_gold_docs(task.items, "search.control")
             scored = _require_scored(r, "search.retriever")
             try:
                 tools = [gold_search_tool(scored, gold_by_item(task.items),
