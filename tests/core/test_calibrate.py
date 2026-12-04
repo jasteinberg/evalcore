@@ -128,3 +128,31 @@ def test_a_single_measured_batch_size_is_flagged():
     assert d["batch_size"] == 1
     assert d["caveats"] == ["only batch 1 was measured: the batch size is "
                             "not a comparison"]
+
+
+def test_p95_interpolates_between_order_statistics():
+    """Type 7: h = 0.95 (n - 1).  n = 5: h = 3.8, so 0.2 x_(4) + 0.8 x_(5)
+    = 0.2*4 + 0.8*5 = 4.8.  n = 1: the value itself."""
+    from evalcore.core.events import p95
+    assert p95([5.0, 1.0, 3.0, 2.0, 4.0]) == pytest.approx(4.8)
+    assert p95([2.0]) == 2.0
+
+
+def test_calibration_and_event_log_share_one_p95(monkeypatch):
+    """Five calls taking 1..5 s (the clock scripted) give the calibration
+    latency_p95_s = 4.8, the value above, not nearest-rank's 5."""
+    import itertools
+    import types
+
+    import evalcore.core.calibrate as cal_mod
+    from evalcore import FunctionBackend
+    clock = itertools.chain.from_iterable((10.0 * i, 10.0 * i + i)
+                                          for i in range(1, 6))
+    # the calibrate module's clock only: the backend reads its own
+    monkeypatch.setattr(cal_mod, "time",
+                        types.SimpleNamespace(perf_counter=lambda: next(clock)))
+    be = FunctionBackend(lambda req: "ok", identity={"model": "fixed"})
+    reqs = [Request(f"r{i}", [{"role": "user", "content": "x"}], {})
+            for i in range(5)]
+    cal = calibrate(be, reqs, n=5)
+    assert cal.latency_p95_s == pytest.approx(4.8)

@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .backends import Backend, Request, Response
+from .events import p95
 from .records import utc_now
 from .spec import digest
 
@@ -75,10 +76,8 @@ def calibrate(backend: Backend, requests: Sequence[Request], n: int = 5,
     cal.n_calls = len(resps)
     cal.errors = [r.error for r in resps if r.error]
     if lat:
-        lat_sorted = sorted(lat)
         cal.latency_median_s = float(statistics.median(lat))
-        cal.latency_p95_s = float(lat_sorted[min(len(lat) - 1,
-                                                 math.ceil(0.95 * len(lat)) - 1)])
+        cal.latency_p95_s = p95(lat)
     cal.in_tokens = _mean([r.meta.get("in_tokens") for r in ok])
     cal.out_tokens = _mean([r.meta.get("out_tokens") for r in ok])
     if ok:

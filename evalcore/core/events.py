@@ -40,6 +40,15 @@ import pandas as pd
 
 from .records import AppendLog, read_jsonl, utc_now
 
+
+def p95(values: Any) -> float:
+    """The 95th percentile by linear interpolation between order
+    statistics (numpy's default, Hyndman and Fan's type 7): with the n
+    values sorted, x_(1+h) where h = 0.95 (n - 1), interpolated.  For
+    n = 5 that is 0.2 x_(4) + 0.8 x_(5).  The one definition for both
+    the calibration's latency and the event log's."""
+    return float(np.quantile(np.asarray(values, dtype=float), 0.95))
+
 __all__ = ["EventLog", "events_path", "format_summary", "parse_log", "read_events",
            "summarize_events"]
 
@@ -145,7 +154,7 @@ def summarize_events(path: str | Path, prices: Mapping[str, float] | None = None
         lat = units["latency_s"].dropna() if "latency_s" in units else []
         if len(lat):
             out["latency_s"] = {"median": float(np.median(lat)),
-                                "p95": float(np.quantile(lat, 0.95))}
+                                "p95": p95(lat)}
         tok_in = float(units.get("in_tokens", pd.Series(dtype=float)).fillna(0).sum())
         tok_out = float(units.get("out_tokens", pd.Series(dtype=float)).fillna(0).sum())
         out["tokens"] = {"in": tok_in, "out": tok_out}
