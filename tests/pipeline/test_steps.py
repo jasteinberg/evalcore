@@ -207,6 +207,32 @@ def test_labels_go_into_the_named_configs_step_records(tmp_path):
     assert "resolved" not in rec["c2"]["gen"]
 
 
+def test_force_one_configs_step(tmp_path):
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    pipes = {"c1": list(toy(a="A")), "c2": list(toy(a="Z"))}
+    run_steps(ws, store, pipes, "run")
+    rows = run_steps(ws, store, pipes, "run", force=frozenset({"c2/gen"}))
+    assert [(r.config, r.step, r.status) for r in rows] == [
+        ("c1", "gen", "done"), ("c1", "fit", "done"),
+        ("c2", "gen", "ran"), ("c2", "fit", "done")]
+
+
+def test_forcing_one_config_of_a_used_shared_entry_is_refused(tmp_path):
+    """c1 and c2 share gen's entry.  Forcing c2/gen would replace the
+    output c1/fit was keyed on in this invocation: refused.  c1/gen, the
+    first user, may be forced, and c2 finds it rerun."""
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    pipes = {"c1": list(toy(b="x")), "c2": list(toy(b="y"))}
+    run_steps(ws, store, pipes, "run")
+    with pytest.raises(ConfigError, match=r"force c2/gen: .*c1/gen's too.*"
+                                          r"Force gen \(every config\)"):
+        run_steps(ws, store, pipes, "run", force=frozenset({"c2/gen"}))
+    rows = run_steps(ws, store, pipes, "run", force=frozenset({"c1/gen"}))
+    assert [(r.config, r.step, r.status) for r in rows] == [
+        ("c1", "gen", "ran"), ("c1", "fit", "done"),
+        ("c2", "gen", "done"), ("c2", "fit", "done")]
+
+
 def test_force_names_must_be_steps(tmp_path):
     with pytest.raises(ConfigError, match=r"no step named \['gne'\]"):
         run_steps(tmp_path, Store(tmp_path), {"c": list(toy())}, "run",

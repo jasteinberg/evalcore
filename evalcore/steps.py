@@ -213,7 +213,8 @@ def run_steps(exp_dir: Path, store: Store,
                     step runs, nothing is written
     mode "link"     link finished outputs into outputs/<config>/<step>;
                     nothing runs
-    mode "run"      run every step not done (or named in `force`), then
+    mode "run"      run every step not done (or named in `force`, as
+                    "step" for every config or "config/step"), then
                     link.  An entry several configs share reruns once
                     under `force`, by the first config naming it
 
@@ -226,7 +227,9 @@ def run_steps(exp_dir: Path, store: Store,
     own steps() that is not a config has none)."""
     if mode not in ("dry-run", "link", "run"):
         raise ConfigError(f"mode {mode!r}: dry-run, link or run")
-    names = {s.name for steps in pipelines.values() for s in steps}
+    # "step" forces that step in every config, "config/step" in one
+    names = {n for c, steps in pipelines.items() for s in steps
+             for n in (s.name, f"{c}/{s.name}")}
     unknown = sorted(force - names)
     if unknown:
         raise ConfigError(f"force: no step named {unknown}")
@@ -239,6 +242,8 @@ def run_steps(exp_dir: Path, store: Store,
     # rerun would replace the output the first one's downstream steps
     # were keyed on.
     forced: dict[tuple[str, str], str] = {}
+    # (kind, key) -> the first "config/step" that used the entry as done
+    used: dict[tuple[str, str], str] = {}
     for config in pipelines:
         for step in pipelines[config]:
             me = f"{config}/{step.name}"
@@ -260,9 +265,16 @@ def run_steps(exp_dir: Path, store: Store,
             fin = store.finished(step.kind, key)
             entry = store.entry(step.kind, key)
             first = forced.get((step.kind, key))
+            named = step.name in force or me in force
             # in a run, a later sharer of a forced entry finds it rerun;
             # in a plan, nothing ran, so it shows as forced too
-            forcing = step.name in force and (first is None or mode != "run")
+            forcing = named and (first is None or mode != "run")
+            if forcing and first is None and (step.kind, key) in used:
+                raise ConfigError(
+                    f"force {me}: its output is {used[(step.kind, key)]}'s "
+                    f"too, which this invocation has already used; a rerun "
+                    f"would replace it under that config's later steps.  "
+                    f"Force {step.name} (every config) instead")
             if fin is not None and not forcing:
                 status, reason = "done", fin["finished_at"]
                 if fin.get("note"):
@@ -276,7 +288,7 @@ def run_steps(exp_dir: Path, store: Store,
                 status, reason = "to run", "unfinished output (resumes)"
             else:
                 status, reason = "to run", "no output"
-            if step.name in force and first is None:
+            if named and first is None:
                 forced[(step.kind, key)] = me
             if mode == "run" and status == "to run":
                 if forcing:
@@ -291,6 +303,7 @@ def run_steps(exp_dir: Path, store: Store,
                     reason += f"; {note}"
             if fin is not None and status in ("done", "ran"):
                 done[me] = Done(entry, fin["output_hash"])
+                used.setdefault((step.kind, key), me)
                 if mode != "dry-run":
                     link(exp_dir / OUTPUTS / config / step.name, entry)
                     record.setdefault(config, {})[step.name] = {

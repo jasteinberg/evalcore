@@ -154,7 +154,9 @@ def ws_main(argv: Sequence[str]) -> int:
     g = r.add_mutually_exclusive_group()
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--link", action="store_true")
-    r.add_argument("--force", action="append", default=[], metavar="STEP")
+    r.add_argument("--force", action="append", default=[],
+                   metavar="STEP|CONFIG/STEP",
+                   help="rerun a step, in every config or in one")
     for p in (n, b, i, r):
         p.add_argument("--store", help=f"store root (else ${STORE_ENV})")
     _add_export_commands(sub)
