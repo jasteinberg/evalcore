@@ -65,7 +65,14 @@ from .core.records import utc_now, write_text_atomic
 from .core.spec import digest, file_sha256
 from .provenance import _git_env, distributions
 from .registry import ConfigError
-from .steps import Store, broken_links, format_plan, link, run_steps
+from .steps import (
+    Store,
+    broken_links,
+    experiment_steps,
+    format_plan,
+    link,
+    run_steps,
+)
 
 __all__ = ["CodeSpec", "check_build", "install_configs", "new_experiment",
            "rebuild", "run_experiment"]
@@ -399,11 +406,11 @@ def _reexec(exp_dir: Path, store: Store, build: Mapping[str, Any],
 def run_experiment(exp_dir: Path, store: Store, mode: str,
                    force: frozenset[str] = frozenset()) -> str:
     """Inside the build: resolve and write the configs, then plan, link or
-    run the experiment's steps (workspace.experiment_steps: config.py's
+    run the experiment's steps (steps.experiment_steps: config.py's
     steps(), else each config as evalcore's run and analyse).  Returns
     the printed report.  (A consumer with its own runner calls workspace
     and steps.run_steps after check_build and check_imports.)"""
-    from .workspace import experiment_steps, resolve_experiment, write_resolved
+    from .workspace import resolve_experiment, write_resolved
     resolved = resolve_experiment(exp_dir)
     report = write_resolved(exp_dir, resolved)
     pipelines = experiment_steps(exp_dir, resolved, cache_root=store.root)

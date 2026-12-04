@@ -416,7 +416,7 @@ def steps(exp_dir, resolved, store_root):
 
 
 def test_config_py_steps_replace_the_default_pair(tmp_path):
-    from evalcore.workspace import experiment_steps
+    from evalcore.steps import experiment_steps
     ws = workspace(tmp_path, "a", [0.0])
     default = experiment_steps(ws, resolve_experiment(ws))
     assert {n: [s.name for s in v] for n, v in default.items()} == {
@@ -427,7 +427,7 @@ def test_config_py_steps_replace_the_default_pair(tmp_path):
 
 
 def test_no_configs_needs_steps(tmp_path):
-    from evalcore.workspace import experiment_steps
+    from evalcore.steps import experiment_steps
     ws = workspace(tmp_path, "a", [0.0])
     (ws / "configs" / "config.py").write_text("def configs():\n    return {}\n")
     with pytest.raises(ConfigError, match="defines no steps"):

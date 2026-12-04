@@ -54,7 +54,7 @@ from .core.spec import digest, file_sha256
 from .pipeline import Experiment
 from .provenance import checkout
 from .registry import ConfigError
-from .workspace import NAME, SINK
+from .workspace import NAME, SINK, Resolved, _call, build
 
 __all__ = ["Done", "ExperimentSteps", "FunctionStep", "PlanRow",
            "PythonExperiments", "Step", "StepIncomplete", "Store", "run_steps"]
@@ -369,7 +369,6 @@ class ExperimentSteps:
         """The Experiment for these upstream outputs, built once (keyed on
         the resolved config), its out in a temporary directory until a
         step points it at its entry."""
-        from .workspace import build  # workspace imports pipeline
         cfg = self.resolved(upstream)
         k = digest(cfg)
         if k not in self._built:
@@ -377,6 +376,26 @@ class ExperimentSteps:
                 self._built[k] = build(self.exp_dir, cfg, Path(tmp) / SINK,
                                        self.cache_root)
         return self._built[k]
+
+
+def experiment_steps(exp_dir: Path, resolved: Sequence[Resolved],
+                     cache_root: Path | None = None) -> dict[str, list[Any]]:
+    """{name: [steps]}: the experiment's own steps(exp_dir, {name: resolved
+    config}, cache_root) when config.py defines it, else evalcore's run and
+    analyse steps for each config (cache_root: see build)."""
+    by_name = {r.name: r.config for r in resolved}
+    own = _call(exp_dir, "steps", exp_dir.resolve(), by_name, cache_root,
+                required=False)
+    if own is None and not by_name:
+        raise ConfigError(f"{exp_dir}: configs() returned nothing and "
+                          f"config.py defines no steps()")
+    if own is not None:
+        if not isinstance(own, Mapping):
+            raise ConfigError(f"{exp_dir}: steps() must return {{name: "
+                              f"[steps]}}, got {type(own).__name__}")
+        return {n: list(v) for n, v in own.items()}
+    return {n: ExperimentSteps(exp_dir, c, cache_root=cache_root).steps()
+            for n, c in by_name.items()}
 
 
 def _finished(label: str, step: str, res: Any, out: Path) -> str | None:

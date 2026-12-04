@@ -38,7 +38,7 @@ path.
 -> {name: [Step]}` (resolved: {name: resolved config}; store_root, where a
 step built in Python puts its cache) for steps of its own, such as a judge
 panel over several configs' runs.  Without it each config is evalcore's run
-and analyse steps (`experiment_steps`).  configs() may return {} only when
+and analyse steps (`steps.experiment_steps`).  configs() may return {} only when
 steps() is defined.
 
 Resolving builds every component, as `python -m evalcore run --dry-run`
@@ -67,7 +67,7 @@ import re
 import sys
 import types
 import typing
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -79,7 +79,7 @@ from .pipeline import Experiment
 from .registry import ConfigError
 
 __all__ = ["REQUIRED", "Resolved", "build", "canonical_json",
-           "current_configs", "experiment_configs", "experiment_steps",
+           "current_configs", "experiment_configs",
            "from_dict", "resolve", "resolve_experiment", "to_dict",
            "write_resolved"]
 
@@ -300,27 +300,6 @@ def experiment_configs(exp_dir: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: configs() must return {{name: config}}, "
                           f"got {type(objs).__name__}")
     return dict(objs)
-
-
-def experiment_steps(exp_dir: Path, resolved: Sequence[Resolved],
-                     cache_root: Path | None = None) -> dict[str, list[Any]]:
-    """{name: [steps]}: the experiment's own steps(exp_dir, {name: resolved
-    config}, cache_root) when config.py defines it, else evalcore's run and
-    analyse steps for each config (cache_root: see build)."""
-    from .steps import ExperimentSteps  # steps imports this module
-    by_name = {r.name: r.config for r in resolved}
-    own = _call(exp_dir, "steps", exp_dir.resolve(), by_name, cache_root,
-                required=False)
-    if own is None and not by_name:
-        raise ConfigError(f"{exp_dir}: configs() returned nothing and "
-                          f"config.py defines no steps()")
-    if own is not None:
-        if not isinstance(own, Mapping):
-            raise ConfigError(f"{exp_dir}: steps() must return {{name: "
-                              f"[steps]}}, got {type(own).__name__}")
-        return {n: list(v) for n, v in own.items()}
-    return {n: ExperimentSteps(exp_dir, c, cache_root=cache_root).steps()
-            for n, c in by_name.items()}
 
 
 def resolve_experiment(exp_dir: Path) -> list[Resolved]:
