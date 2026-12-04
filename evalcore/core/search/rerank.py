@@ -9,7 +9,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from ..backends.base import _checkpoint
+from ..backends.base import checkpoint
 from ..embed import _on_device
 from .base import Hit, Retriever, _uses_repeat
 
@@ -52,7 +52,7 @@ class HFCrossEncoder:
         self.max_length, self.batch_size, self.device = max_length, batch_size, device
 
     def identity(self) -> dict[str, Any]:
-        return {"scorer": "hf-cross-encoder", **_checkpoint(self.model),
+        return {"scorer": "hf-cross-encoder", **checkpoint(self.model),
                 "max_length": self.max_length}
 
     def score(self, query: str, docs: Sequence[str]) -> np.ndarray:

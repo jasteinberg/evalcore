@@ -34,7 +34,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from .backends.base import Fatal, Transient, _checkpoint, _retrying
+from .backends.base import Fatal, Transient, _retrying, checkpoint
 from .records import write_atomic
 from .spec import digest
 
@@ -200,7 +200,7 @@ class HFEmbedder(Embedder):
             self.tok.pad_token = self.tok.eos_token
 
     def identity(self) -> dict[str, Any]:
-        return {"embedder": "hf", **_checkpoint(self.model),
+        return {"embedder": "hf", **checkpoint(self.model),
                 "dtype": _dtype(self.model),
                 "pooling": self.pooling, "prefixes": self.prefixes,
                 "max_length": self.max_length}

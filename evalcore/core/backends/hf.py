@@ -24,6 +24,7 @@ from .base import (
     Fatal,
     Request,
     Response,
+    checkpoint,
     decode_signature,
     filled,
     merge_params,
@@ -170,10 +171,7 @@ class HFBackend(Backend):
         # axis), and only config._commit_hash tells them apart.  The probe
         # is named by its own identity, since what it captures is cached
         # alongside the text.
-        return {**self._base_identity(),
-                "model": getattr(self.model, "name_or_path", None),
-                "commit": getattr(getattr(self.model, "config", None),
-                                  "_commit_hash", None),
+        return {**self._base_identity(), **checkpoint(self.model),
                 # the same weights in bf16 and fp32 give different logits,
                 # and a chat template decides the prompt the model reads,
                 # but neither shows in the request

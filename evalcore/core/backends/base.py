@@ -262,7 +262,7 @@ class Backend:
         pass
 
 
-def _checkpoint(model: Any) -> dict[str, Any]:
+def checkpoint(model: Any) -> dict[str, Any]:
     """A local model's checkpoint: its path or hub id, and the snapshot
     loaded (a hub id keeps one name_or_path at every revision)."""
     return {"model": getattr(model, "name_or_path", None),
