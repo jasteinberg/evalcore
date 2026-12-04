@@ -1,14 +1,14 @@
 {
-  "build_hash": "32a2255c73397f2a76c33c4df362eb79",
-  "built_at": "2026-12-04T11:30:15+00:00",
+  "build_hash": "af7d6b70d37432cc2270d4ef77225bad",
+  "built_at": "2026-12-04T13:16:30+00:00",
   "code": {
     "evalcore": {
-      "commit": "513786647a071d9b5e12cd2b333dc67ed59d011a",
+      "commit": "e4d31e40f609bfaf72404ffbd10ad7ff2977492f",
       "packages": [
         "evalcore"
       ],
-      "tree": "099e553d1326b661d6fecbe9ac481a6d7fdd7d72",
-      "worktree": "code/evalcore-513786647a07"
+      "tree": "7aeff44a9086ba0e010a6ebe7c90670bb3dc2db7",
+      "worktree": "code/evalcore-e4d31e40f609"
     }
   },
   "distributions": {
