@@ -65,6 +65,7 @@ from typing import Any
 
 from .core.records import utc_now, write_atomic
 from .core.spec import digest
+from .pipeline import GIT_LOCAL_ENV, _git_env  # noqa: F401 (re-exported)
 from .registry import ConfigError
 from .steps import Store, broken_links, format_plan, link, run_steps
 
@@ -79,23 +80,6 @@ STORE_ENV = "EVALCORE_STORE"
 IN_BUILD_ENV = "EVALCORE_IN_BUILD"
 COMMIT_LEN = 12
 GITIGNORE = "code/\noutputs/\n"
-
-
-# `git rev-parse --local-env-vars`: variables that point git at a
-# repository.  A git hook (or `git rebase -x`) exports some of them, e.g.
-# GIT_INDEX_FILE=.git/index, relative, which `git -C <other repo>` would
-# then resolve inside that repo.  Every git call here drops them, so `-C`
-# alone decides the repository.
-GIT_LOCAL_ENV = frozenset({
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
-    "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
-    "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE",
-    "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
-    "GIT_INTERNAL_SUPER_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"})
-
-
-def _git_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV}
 
 
 def _git(repo: Path, *args: str) -> str:

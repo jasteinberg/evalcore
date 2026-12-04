@@ -24,6 +24,7 @@ import functools
 import hashlib
 import importlib.metadata
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -719,9 +720,27 @@ def source_digest(pkg: Path) -> str:
     return h.hexdigest()
 
 
+# `git rev-parse --local-env-vars`: variables that point git at a
+# repository.  A git hook (or `git rebase -x`) exports some of them, e.g.
+# GIT_INDEX_FILE=.git/index, relative, which `git -C <other repo>` would
+# then resolve inside that repo.  Every git call in evalcore drops them,
+# so `-C` alone decides the repository.
+GIT_LOCAL_ENV = frozenset({
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+    "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+    "GIT_INTERNAL_SUPER_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"})
+
+
+def _git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV}
+
+
 def _git(pkg: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(pkg), *args], capture_output=True,
-                          text=True, timeout=10, check=True).stdout
+                          text=True, timeout=10, check=True,
+                          env=_git_env()).stdout
 
 
 def _script() -> dict[str, Any] | None:
@@ -797,7 +816,7 @@ def provenance(pkg: Path = PACKAGE) -> dict[str, Any]:
                 p = subprocess.run(
                     ["git", "-C", str(pkg), "diff", "--binary", "--no-index",
                      "--", "/dev/null", u], capture_output=True, text=True,
-                    timeout=10, check=False)
+                    timeout=10, check=False, env=_git_env())
                 if p.returncode not in (0, 1):     # 1 = "differs", the norm
                     raise RuntimeError(f"git diff of untracked {u!r} failed "
                                        f"({p.returncode}): {p.stderr.strip()}")

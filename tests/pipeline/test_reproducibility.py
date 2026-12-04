@@ -225,3 +225,25 @@ def test_a_resolved_config_finds_its_plugins_from_anywhere(tmp_path,
     exp = from_config(cdir / "c.json")
     assert exp.config["plugins"] == [str((cdir / "my_plugin.py").resolve())]
     assert from_config(exp.config).job_hash() == exp.job_hash()
+
+
+def test_a_hooks_git_environment_does_not_change_the_provenance(
+        tmp_path, monkeypatch):
+    """A pre-commit hook (which runs this suite) exports GIT_DIR and
+    GIT_INDEX_FILE, relative to the repository it commits in.  Read from
+    the package directory they name no repository, so the commit and the
+    dirty flag would be lost.  They are dropped, and git's own answer, from
+    a clean environment, is reported."""
+    if shutil.which("git") is None:
+        pytest.skip("no git")
+    repo = tmp_path / "repo"
+    shutil.copytree(PKG, repo / "evalcore",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    git(tmp_path, "init", "-q", str(repo))
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    head = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setenv("GIT_DIR", ".git")
+    monkeypatch.setenv("GIT_INDEX_FILE", ".git/index")
+    prov = provenance(repo / "evalcore")
+    assert (prov["commit"], prov["dirty"], prov["diff"]) == (head, False, "")
