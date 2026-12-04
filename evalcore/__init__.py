@@ -13,8 +13,8 @@ The package in three layers, each importable on its own:
   core/        how model calls are made, keyed, cached, recorded, resumed
     spec         Cell, Item, Unit: content-addressed identity, grids
     backends/    Request/Response, the Backend contract, HTTP (three
-                 providers), local HF (teacher forcing, candidate scoring,
-                 probes), the cache, conformance checks
+                 providers) and vLLM, local HF (teacher forcing, candidate
+                 scoring, probes), the cache, conformance checks
     runner       plan() then execute(), or a Runner held open: resume decisions,
                  retries, rows, status
     records      the append-only sink, plan manifest, array sidecars
@@ -22,6 +22,7 @@ The package in three layers, each importable on its own:
     events       the run's event log: read, summarise, parse foreign logs
     calibrate    measure a backend, derive workers / batch size
     agent, tools multi-turn tool use
+    sandbox      DockerSandbox and shell_tool: one container per episode
     hooks        forward hooks done safely
     embed        embedders (function, HF, OpenAI / Gemini), the vector cache
     search       BM25, exact and FAISS indexes, dense retrieval, reranking,
@@ -30,18 +31,38 @@ The package in three layers, each importable on its own:
   tasks/       what is asked and how it is scored
     base, formats, graders   Task, the canonical task format, graders
     arithmetic, log_qa, search_qa   built-in generated tasks
+    judge        a judge run over a finished run's answers, judge panels
+    judge_calibration   answers whose correctness is known by construction
   evaluation/  what the numbers mean
     stats        cluster/paired bootstrap, ICC, n_eff, multiple comparisons
     curves       curves along a model axis: chi, composition, crossings
     attrition    the six-state accounting of a plan
     retrieval    recall@k, hit@k, nDCG@k, MRR with cluster intervals
-    baselines, contamination, plots
+    judges       judge error rates, debiasing, agreement, majority verdict
+    baselines    trivial-predictor floors and headroom
+    contamination   n-gram overlap and longest match against a reference
+    plots        CI, forest, paired-scatter and design-effect figures
 
-  pipeline     Experiment: the stages in order, each replaceable
+  pipeline     Experiment: the stages in order, each replaceable, and the
+               completion marker
   analyses     what the analyse stage computes: attrition, summary,
                retrieval, curves, or any function of the frame
+  provenance   the code, script and environment that produced a result:
+               source digest, git commit and diff, distributions
   config       an Experiment from JSON
   registry     named factories: any component, yours included, by name
+  workspace    configs written in Python, resolved to JSON, and the
+               resolved-config directories with their index
+  steps        the step contract, the content-addressed store, run_steps,
+               evalcore's run and analyse steps
+  build        experiment directories that pin their code as git
+               worktrees: ws new, rebuild, install-configs, run
+  export       ws export and ws check-release
+  ray_shards   the shards of a sweep run by Ray actors (one model load
+               per actor), then merged
+  testing      assert_same and to_plain: comparisons with a stated
+               tolerance, golden snapshots
+  __main__     the command line: run, merge, summarize, list, ws
 
 Nothing above `core/backends` knows whether a model is reached over HTTP
 or run locally.
