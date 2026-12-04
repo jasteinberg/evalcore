@@ -329,6 +329,36 @@ def test_bytecode_caches_in_the_worktree_are_not_edits(made):
     assert check_build(exp, store) == build
 
 
+def test_environment_changes_are_named():
+    from evalcore.build import _environment_changes
+    build = {"python": "3.11.9",
+             "distributions": {"numpy": "1.26.4", "httpx": "0.27.0"}}
+    env = {"python": "3.12.1",
+           "distributions": {"numpy": "2.0.0", "torch": "2.5.0"}}
+    assert _environment_changes(build, env) == [
+        "python 3.11.9 -> 3.12.1", "-httpx 0.27.0", "numpy 1.26.4 -> 2.0.0",
+        "+torch 2.5.0"]
+    assert _environment_changes(build, build) == []
+
+
+def test_a_changed_environment_is_refused_until_rebuilt(made):
+    """build.json records an older numpy than the one running: ws run
+    refuses, naming it.  `rebuild` with no repos records this environment
+    and keeps the pins."""
+    _, store, exp, build = made
+    import numpy
+    rec = json.loads((exp / "build.json").read_text())
+    rec["distributions"]["numpy"] = "0.0.1"
+    (exp / "build.json").write_text(json.dumps(rec))
+    with pytest.raises(ConfigError,
+                       match=rf"numpy 0.0.1 -> {numpy.__version__}.*ws rebuild"):
+        check_build(exp, store)
+    new = rebuild(exp, [], store)
+    assert new["code"] == build["code"]
+    assert [h["distributions"]["numpy"] for h in new["history"]] == ["0.0.1"]
+    assert check_build(exp, store) == new
+
+
 def test_an_edit_in_the_worktree_is_refused(made):
     _, store, exp, build = made
     (store.root / build["code"]["toy"]["worktree"] / "toy" / "__init__.py"

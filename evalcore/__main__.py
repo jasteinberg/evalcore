@@ -141,9 +141,10 @@ def ws_main(argv: Sequence[str]) -> int:
                    metavar="NAME=REPO@REF")
     n.add_argument("--template", required=True, metavar="NAME")
     n.add_argument("--from", dest="from_dir", type=Path)
-    b = sub.add_parser("rebuild", help="re-pin code repos")
+    b = sub.add_parser("rebuild", help="re-pin code repos and record the "
+                       "environment (no --code: the environment only)")
     b.add_argument("dir", type=Path)
-    b.add_argument("--code", action="append", required=True,
+    b.add_argument("--code", action="append", default=[],
                    metavar="NAME=REPO@REF")
     i = sub.add_parser("install-configs", help="update configs/ from the "
                        "build's template")

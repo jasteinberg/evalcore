@@ -248,8 +248,9 @@ def new_experiment(exp_dir: Path, code: Sequence[CodeSpec], template: str,
 
 def rebuild(exp_dir: Path, code: Sequence[CodeSpec], store: Store
             ) -> dict[str, Any]:
-    """Re-pin the named repos (others keep their pin).  The previous build
-    moves into "history"."""
+    """Re-pin the named repos (others keep their pin) and record the
+    current environment; with no repos named, only the environment.  The
+    previous build moves into "history"."""
     old = json.loads((exp_dir / BUILD_JSON).read_text())
     unknown = sorted({c.name for c in code} - set(old["code"]))
     if unknown:
@@ -345,7 +346,9 @@ def install_configs(exp_dir: Path, store: Store, force: bool = False
 
 def check_build(exp_dir: Path, store: Store) -> dict[str, Any]:
     """The build, after checking each worktree exists, is at its commit,
-    and is clean (an edit inside a worktree would run unrecorded code)."""
+    and is clean (an edit inside a worktree would run unrecorded code), and
+    that the running Python and installed distributions are those the
+    build records (else results would carry a record of other versions)."""
     build: dict[str, Any] = json.loads((exp_dir / BUILD_JSON).read_text())
     for name, c in build["code"].items():
         tree = store.root / c["worktree"]
@@ -360,7 +363,32 @@ def check_build(exp_dir: Path, store: Store) -> dict[str, Any]:
             if "__pycache__" not in ln and not ln.endswith(".pyc"))
         if dirty:
             raise ConfigError(f"{name}: {tree} has edits:\n{dirty}")
+    changed = _environment_changes(build, _environment())
+    if changed:
+        raise ConfigError(f"{exp_dir.name}: the environment differs from the "
+                          f"one build.json records: {changed}.  "
+                          f"`ws rebuild {exp_dir}` (with no --code) records "
+                          f"this one, the old in the build's history")
     return build
+
+
+def _environment_changes(build: Mapping[str, Any], env: Mapping[str, Any]
+                         ) -> list[str]:
+    """What differs between the build's recorded Python and distributions
+    and `env`: "python 3.11.9 -> 3.12.1", "numpy 1.26.4 -> 2.0.0",
+    "+torch 2.5.0" (installed since), "-httpx 0.27.0" (removed)."""
+    out = []
+    if build["python"] != env["python"]:
+        out.append(f"python {build['python']} -> {env['python']}")
+    old, new = build["distributions"], env["distributions"]
+    for d in sorted(set(old) | set(new)):
+        if d not in new:
+            out.append(f"-{d} {old[d]}")
+        elif d not in old:
+            out.append(f"+{d} {new[d]}")
+        elif old[d] != new[d]:
+            out.append(f"{d} {old[d]} -> {new[d]}")
+    return out
 
 
 def check_imports(build: Mapping[str, Any], store: Store,
