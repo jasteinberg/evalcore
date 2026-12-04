@@ -413,6 +413,27 @@ ADAPTERS = {"anthropic": (_anthropic_adapter, _anthropic_parse),
             "vllm": (_vllm_adapter, _openai_parse)}
 
 
+# Per provider: the environment variable holding the API key, the API's
+# base URL (a vLLM server has none: its URL is given), and how the key is
+# sent.  Read-only: shared by every backend and embedder.
+API_KEY_ENV = MappingProxyType({"anthropic": "ANTHROPIC_API_KEY",
+                                "openai": "OPENAI_API_KEY",
+                                "gemini": "GEMINI_API_KEY",
+                                "vllm": "VLLM_API_KEY"})
+BASE_URLS = MappingProxyType({"anthropic": "https://api.anthropic.com",
+                              "openai": "https://api.openai.com",
+                              "gemini": "https://generativelanguage.googleapis.com"})
+
+
+def auth_headers(flavour: str, key: str) -> dict[str, str]:
+    """The headers that carry API key `key` to provider `flavour`."""
+    if flavour == "anthropic":
+        return {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    if flavour == "gemini":
+        return {"x-goog-api-key": key}
+    return {"authorization": f"Bearer {key}"}
+
+
 class HTTPBackend(Backend):
     """Thread-safe chat-completions client.  Classifies 408/409/429/5xx and
     transport errors as Transient and everything else as Fatal, so the retry
@@ -420,14 +441,8 @@ class HTTPBackend(Backend):
 
     name = "http"
     supports_tools = True
-    # read-only: shared by every instance, so a mutation would leak
-    BASES = MappingProxyType({"anthropic": "https://api.anthropic.com",
-                              "openai": "https://api.openai.com",
-                              "gemini": "https://generativelanguage.googleapis.com"})
-    ENV = MappingProxyType({"anthropic": "ANTHROPIC_API_KEY",
-                            "openai": "OPENAI_API_KEY",
-                            "gemini": "GEMINI_API_KEY",
-                            "vllm": "VLLM_API_KEY"})
+    BASES = BASE_URLS
+    ENV = API_KEY_ENV
 
     def __init__(self, flavour: str = "anthropic", api_key: str | None = None,
                  base_url: str | None = None, timeout: float = 120.0,
@@ -445,15 +460,11 @@ class HTTPBackend(Backend):
         if flavour == "vllm":
             # a vLLM server started without --api-key reads no key
             if key:
-                headers |= {"authorization": f"Bearer {key}"}
+                headers |= auth_headers(flavour, key)
         elif not key:
             raise Fatal(f"no API key: set ${env}")
-        elif flavour == "anthropic":
-            headers |= {"x-api-key": key, "anthropic-version": "2023-06-01"}
-        elif flavour == "gemini":
-            headers |= {"x-goog-api-key": key}
         else:
-            headers |= {"authorization": f"Bearer {key}"}
+            headers |= auth_headers(flavour, key)
         headers |= dict(extra_headers or {})
         self.flavour = flavour
         if base_url is None and flavour not in self.BASES:

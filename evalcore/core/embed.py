@@ -35,6 +35,7 @@ from typing import Any, Literal
 import numpy as np
 
 from .backends.base import Fatal, Transient, _retrying, checkpoint
+from .backends.http import API_KEY_ENV, BASE_URLS, auth_headers
 from .records import write_atomic
 from .spec import digest
 
@@ -253,10 +254,8 @@ class HTTPEmbedder(Embedder):
     Rate limits and 5xx are retried with the backends' policy (honouring
     Retry-After).  Anything else raises Fatal."""
 
-    ENV = MappingProxyType({"openai": "OPENAI_API_KEY",
-                            "gemini": "GEMINI_API_KEY"})
-    BASES = MappingProxyType({"openai": "https://api.openai.com",
-                              "gemini": "https://generativelanguage.googleapis.com"})
+    ENV = MappingProxyType({f: API_KEY_ENV[f] for f in ("openai", "gemini")})
+    BASES = MappingProxyType({f: BASE_URLS[f] for f in ("openai", "gemini")})
 
     def __init__(self, flavour: str, model: str, dimensions: int | None = None,
                  api_key: str | None = None, base_url: str | None = None,
@@ -268,8 +267,7 @@ class HTTPEmbedder(Embedder):
         key = api_key or os.environ.get(self.ENV[flavour])
         if not key:
             raise Fatal(f"no API key: set ${self.ENV[flavour]}")
-        headers = ({"authorization": f"Bearer {key}"} if flavour == "openai"
-                   else {"x-goog-api-key": key})
+        headers = auth_headers(flavour, key)
         self.flavour, self.model, self.dimensions = flavour, model, dimensions
         self.base_url = base_url or self.BASES[flavour]
         self.batch_size, self.attempts = batch_size, attempts
