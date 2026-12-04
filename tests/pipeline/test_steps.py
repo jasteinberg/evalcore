@@ -131,6 +131,45 @@ def test_force_reruns_and_keeps_the_previous_output(tmp_path):
     assert len(kept) == 1 and (kept[0] / "value.txt").read_text() == "A"
 
 
+def test_force_reruns_a_shared_entry_once(tmp_path):
+    """Two configs share gen's entry.  Forcing gen reruns it once, by the
+    first config; the second finds it rerun.  One previous output is set
+    aside."""
+    store, ws = Store(tmp_path / "store"), tmp_path / "ws"
+    gen1, fit1 = toy(b="x")
+    gen2, fit2 = toy(b="y")
+    pipes = {"c1": [gen1, fit1], "c2": [gen2, fit2]}
+    run_steps(ws, store, pipes, "run")
+    plan = run_steps(ws, store, pipes, "dry-run", force=frozenset({"gen"}))
+    assert [(r.config, r.status, r.reason) for r in plan if r.step == "gen"
+            ] == [("c1", "to run", "forced"),
+                  ("c2", "to run", "forced; runs once, by c1/gen")]
+    rows = run_steps(ws, store, pipes, "run", force=frozenset({"gen"}))
+    assert [(r.config, r.step, r.status) for r in rows] == [
+        ("c1", "gen", "ran"), ("c1", "fit", "done"),
+        ("c2", "gen", "done"), ("c2", "fit", "done")]
+    assert rows[2].reason.endswith("; forced once, by c1/gen")
+    assert len(gen1.runs) + len(gen2.runs) == 2        # first run + one rerun
+    assert len(list((store.root / "steps").glob("toy-*.replaced-*"))) == 1
+
+
+def test_set_aside_twice_in_one_second_keeps_both(tmp_path, monkeypatch):
+    import evalcore.steps as steps_mod
+    monkeypatch.setattr(steps_mod, "utc_now",
+                        lambda: "2026-12-04T10:04:28+00:00")
+    store = Store(tmp_path / "store")
+    key = "0123456789abcdef" + "f" * 16
+    names = []
+    for text in ("first", "second"):
+        store.entry("toy", key).mkdir(parents=True)
+        (store.entry("toy", key) / "value.txt").write_text(text)
+        names.append(store.set_aside("toy", key).name)
+    assert names == ["toy-0123456789abcdef.replaced-20261204T100428+0000",
+                     "toy-0123456789abcdef.replaced-20261204T100428+0000-2"]
+    assert [(store.root / "steps" / n / "value.txt").read_text()
+            for n in names] == ["first", "second"]
+
+
 def test_force_names_must_be_steps(tmp_path):
     with pytest.raises(ConfigError, match=r"no step named \['gne'\]"):
         run_steps(tmp_path, Store(tmp_path), {"c": list(toy())}, "run",

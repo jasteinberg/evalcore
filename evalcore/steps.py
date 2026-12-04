@@ -151,13 +151,19 @@ class Store:
         return rec
 
     def set_aside(self, kind: str, key: str) -> Path | None:
-        """Rename an existing entry to <entry>.replaced-<time>, so a forced
-        rerun starts empty and nothing is deleted.  Returns the new name."""
+        """Rename an existing entry to <entry>.replaced-<time>[-<n>], so a
+        forced rerun starts empty and nothing is deleted.  The time is to the
+        second, so a second set-aside within it takes the next free n.
+        Returns the new name."""
         e = self.entry(kind, key)
         if not e.exists():
             return None
         stamp = utc_now().replace(":", "").replace("-", "")
         dest = e.with_name(f"{e.name}.replaced-{stamp}")
+        n = 1
+        while dest.exists():
+            n += 1
+            dest = e.with_name(f"{e.name}.replaced-{stamp}-{n}")
         e.rename(dest)
         return dest
 
@@ -205,7 +211,8 @@ def run_steps(exp_dir: Path, store: Store,
     mode "link"     link finished outputs into outputs/<config>/<step>;
                     nothing runs
     mode "run"      run every step not done (or named in `force`), then
-                    link
+                    link.  An entry several configs share reruns once
+                    under `force`, by the first config naming it
 
     The keys found are written to <exp_dir>/steps.json ({config: {step:
     {kind, key}}}) in "link" and "run", so the experiment's tracked text
@@ -220,6 +227,11 @@ def run_steps(exp_dir: Path, store: Store,
     record: dict[str, dict[str, dict[str, str]]] = {}
     done: dict[str, Done] = {}          # "config/step" -> its output
     seen: set[str] = set()              # "config/step" already listed
+    # (kind, key) -> the "config/step" that forced it.  Configs share an
+    # entry by key, so a forced step reruns once per invocation: a second
+    # rerun would replace the output the first one's downstream steps
+    # were keyed on.
+    forced: dict[tuple[str, str], str] = {}
     for config in pipelines:
         for step in pipelines[config]:
             me = f"{config}/{step.name}"
@@ -240,18 +252,27 @@ def run_steps(exp_dir: Path, store: Store,
             key = step.key(upstream)
             fin = store.finished(step.kind, key)
             entry = store.entry(step.kind, key)
-            if fin is not None and step.name not in force:
+            first = forced.get((step.kind, key))
+            # in a run, a later sharer of a forced entry finds it rerun;
+            # in a plan, nothing ran, so it shows as forced too
+            forcing = step.name in force and (first is None or mode != "run")
+            if fin is not None and not forcing:
                 status, reason = "done", fin["finished_at"]
                 if fin.get("note"):
                     reason += f"; {fin['note']}"
-            elif step.name in force:
-                status, reason = "to run", "forced"
+                if first is not None:
+                    reason += f"; forced once, by {first}"
+            elif forcing:
+                status, reason = "to run", ("forced" if first is None else
+                                            f"forced; runs once, by {first}")
             elif entry.exists():
                 status, reason = "to run", "unfinished output (resumes)"
             else:
                 status, reason = "to run", "no output"
+            if step.name in force and first is None:
+                forced[(step.kind, key)] = me
             if mode == "run" and status == "to run":
-                if step.name in force:
+                if forcing:
                     aside = store.set_aside(step.kind, key)
                     reason += f"; previous kept as {aside.name}" if aside else ""
                 entry.mkdir(parents=True, exist_ok=True)
