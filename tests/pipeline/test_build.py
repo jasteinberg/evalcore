@@ -244,6 +244,34 @@ def test_config_py_is_never_replaced_without_force(made):
         install_configs(exp, store)
 
 
+def test_an_edited_config_py_does_not_block_a_template_change_elsewhere(made):
+    """The normal case: the experiment wrote its own config.py, and the
+    template changed only a defaults file.  That file is replaced and
+    config.py stays, with no refusal and no --force."""
+    repo, store, exp, _ = made
+    mine = CONFIG + "# this experiment's\n"
+    (exp / "configs" / "config.py").write_text(mine)
+    commit(repo, {"configs/defaults/backend.py": "LATENCY = 0.5\n"})
+    rebuild(exp, [CodeSpec(f"toy={repo}@HEAD")], store)
+    report = install_configs(exp, store)
+    assert report["replaced"] == ["defaults/backend.py"]
+    assert report["edited_here"] == ["config.py"]
+    assert report["edited"] == []
+    assert (exp / "configs" / "config.py").read_text() == mine
+    assert (exp / "configs/defaults/backend.py").read_text() == "LATENCY = 0.5\n"
+
+
+def test_an_edited_default_the_template_left_alone_is_kept(made):
+    repo, store, exp, _ = made
+    (exp / "configs/defaults/backend.py").write_text("LATENCY = 9.0\n")
+    commit(repo, {"configs/defaults/task.py": "N = 3\n"})
+    rebuild(exp, [CodeSpec(f"toy={repo}@HEAD")], store)
+    report = install_configs(exp, store)
+    assert report["edited_here"] == ["defaults/backend.py"]
+    assert report["copied"] == ["defaults/task.py"]
+    assert (exp / "configs/defaults/backend.py").read_text() == "LATENCY = 9.0\n"
+
+
 def test_force_needs_the_experiment_committed(made, tmp_path):
     repo, store, exp, _ = made
     (exp / "configs/defaults/backend.py").write_text("LATENCY = 9.0\n")

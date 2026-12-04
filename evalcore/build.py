@@ -303,10 +303,13 @@ def install_configs(exp_dir: Path, store: Store, force: bool = False
 
         no copy            copied
         cur == new         unchanged
+        new == base        edited_here: the template did not change it, so
+                           the experiment's copy stays, edited or not
         cur == base        replaced (the experiment had not edited it)
-        otherwise          edited: refused, and nothing is installed,
-                           unless force (which needs the directory committed,
-                           so the overwritten copy stays in git history)
+        otherwise          edited (both sides changed it): refused, and
+                           nothing is installed, unless force (which needs
+                           the directory committed, so the overwritten copy
+                           stays in git history)
 
     config.py is the experiment's own and is never replaced unless it is
     identical to the new template or force is given.  Files no longer in
@@ -319,15 +322,20 @@ def install_configs(exp_dir: Path, store: Store, force: bool = False
                  for f in sorted(tdir.rglob("*.py"))
                  if "__pycache__" not in f.parts}
     report: dict[str, list[str]] = {"copied": [], "unchanged": [],
-                                    "replaced": [], "edited": [], "kept": []}
+                                    "edited_here": [], "replaced": [],
+                                    "edited": [], "kept": []}
     for rel, f in new_files.items():
         cur = exp_dir / CONFIGS / rel
         new = _sha256(f)
+        # None: the file was not in the template when it was copied
+        base = source["files"].get(rel)
         if not cur.exists():
             report["copied"].append(rel)
         elif _sha256(cur) == new:
             report["unchanged"].append(rel)
-        elif rel != "config.py" and _sha256(cur) == source["files"].get(rel):
+        elif new == base:
+            report["edited_here"].append(rel)
+        elif rel != "config.py" and _sha256(cur) == base:
             report["replaced"].append(rel)
         else:
             report["edited"].append(rel)
@@ -337,8 +345,9 @@ def install_configs(exp_dir: Path, store: Store, force: bool = False
                             - set(new_files))
     if report["edited"] and not force:
         raise ConfigError(f"install-configs: {report['edited']} edited in "
-                          f"this experiment and changed in the template; "
-                          f"nothing installed.  Merge by hand, or --force "
+                          f"this experiment and changed in the template "
+                          f"since it was copied; nothing installed.  Merge "
+                          f"by hand, or --force "
                           f"(overwrites them)")
     if force and report["edited"] and not _committed(exp_dir):
         raise ConfigError(f"install-configs --force: commit {exp_dir} first, "
