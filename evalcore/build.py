@@ -50,7 +50,6 @@ Drafted with the assistance of Claude (Anthropic).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import importlib.metadata
 import json
@@ -63,8 +62,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .core.records import utc_now, write_atomic
-from .core.spec import digest
+from .core.records import utc_now, write_text_atomic
+from .core.spec import digest, file_sha256
 from .provenance import _git_env
 from .registry import ConfigError
 from .steps import Store, broken_links, format_plan, link, run_steps
@@ -93,11 +92,7 @@ def _git(repo: Path, *args: str) -> str:
 
 def _write_json(path: Path, obj: Any) -> None:
     text = json.dumps(obj, indent=2, sort_keys=True) + "\n"
-    write_atomic(path, lambda tmp: tmp.write_text(text))
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    write_text_atomic(path, text)
 
 
 # ---- code ------------------------------------------------------------------------
@@ -219,7 +214,7 @@ def _copy_configs(src: Path, dest: Path) -> dict[str, str]:
         rel = f.relative_to(src).as_posix()
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(f, dest / rel)
-        files[rel] = _sha256(f)
+        files[rel] = file_sha256(f)
     return files
 
 
@@ -316,16 +311,16 @@ def install_configs(exp_dir: Path, store: Store, force: bool = False
                                     "edited": [], "kept": []}
     for rel, f in new_files.items():
         cur = exp_dir / CONFIGS / rel
-        new = _sha256(f)
+        new = file_sha256(f)
         # None: the file was not in the template when it was copied
         base = source["files"].get(rel)
         if not cur.exists():
             report["copied"].append(rel)
-        elif _sha256(cur) == new:
+        elif file_sha256(cur) == new:
             report["unchanged"].append(rel)
         elif new == base:
             report["edited_here"].append(rel)
-        elif rel != "config.py" and _sha256(cur) == base:
+        elif rel != "config.py" and file_sha256(cur) == base:
             report["replaced"].append(rel)
         else:
             report["edited"].append(rel)
@@ -346,7 +341,7 @@ def install_configs(exp_dir: Path, store: Store, force: bool = False
         (exp_dir / CONFIGS / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(new_files[rel], exp_dir / CONFIGS / rel)
     source["commit"] = build["code"][tname]["commit"]
-    source["files"] = {rel: _sha256(f) for rel, f in new_files.items()}
+    source["files"] = {rel: file_sha256(f) for rel, f in new_files.items()}
     _write_json(exp_dir / CONFIGS / SOURCE_JSON, source)
     return report
 

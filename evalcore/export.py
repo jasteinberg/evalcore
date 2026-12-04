@@ -57,7 +57,7 @@ from typing import Any
 
 from .build import BUILD_JSON, CONFIGS, IN_BUILD_ENV, CodeSpec, rebuild
 from .config import input_files
-from .core.records import read_jsonl, utc_now, write_atomic
+from .core.records import read_jsonl, utc_now, write_text_atomic
 from .provenance import _git_env
 from .registry import ConfigError
 from .steps import FINISHED, STEPS_JSON, Store
@@ -255,7 +255,7 @@ def export(exp_dirs: Sequence[Path], to: Path, store: Store,
         raise ConfigError(f"export {to}: machine paths or the user name left "
                           f"in {leaks}; no {EXPORT_JSON} written")
     text = json.dumps(record, indent=2, sort_keys=True) + "\n"
-    write_atomic(to / EXPORT_JSON, lambda tmp: tmp.write_text(text))
+    write_text_atomic(to / EXPORT_JSON, text)
     return record
 
 

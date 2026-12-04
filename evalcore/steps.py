@@ -41,7 +41,6 @@ Drafted with the assistance of Claude (Anthropic).
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 import re
@@ -51,9 +50,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .core.records import utc_now, write_atomic
-from .core.spec import digest
-from .pipeline import Experiment, checkout
+from .core.records import utc_now, write_text_atomic
+from .core.spec import digest, file_sha256
+from .pipeline import Experiment
+from .provenance import checkout
 from .registry import ConfigError
 
 __all__ = ["Done", "ExperimentSteps", "FunctionStep", "PlanRow",
@@ -150,8 +150,7 @@ class Store:
         rec = {"kind": kind, "key": key, "output_hash": output_hash,
                "finished_at": utc_now(), "code": checkout(), "note": note}
         text = json.dumps(rec, indent=2, sort_keys=True) + "\n"
-        write_atomic(self.entry(kind, key) / FINISHED,
-                     lambda tmp: tmp.write_text(text))
+        write_text_atomic(self.entry(kind, key) / FINISHED, text)
         return rec
 
     def set_aside(self, kind: str, key: str) -> Path | None:
@@ -307,7 +306,7 @@ def run_steps(exp_dir: Path, store: Store,
                 release()
     if mode != "dry-run":
         text = json.dumps(record, indent=2, sort_keys=True) + "\n"
-        write_atomic(exp_dir / STEPS_JSON, lambda tmp: tmp.write_text(text))
+        write_text_atomic(exp_dir / STEPS_JSON, text)
     return rows
 
 
@@ -330,10 +329,6 @@ def broken_links(exp_dir: Path) -> list[Path]:
 
 
 # ---- evalcore's steps ------------------------------------------------------------
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
 
 ConfigFor = Callable[[Mapping[str, Done]], Mapping[str, Any]]
 
@@ -437,7 +432,7 @@ class _RunStep:
         return _finished(self.name, self.name, exp.run(), out)
 
     def output_hash(self, out: Path) -> str:
-        return _sha256(out / SINK)
+        return file_sha256(out / SINK)
 
     def release(self) -> None:
         self.owner._built.clear()
@@ -476,7 +471,7 @@ class _AnalyseStep:
     def output_hash(self, out: Path) -> str:
         adir = out / f"{SINK}.analysis"
         files = sorted(adir.iterdir()) if adir.exists() else []
-        return digest({f.name: _sha256(f) for f in files})
+        return digest({f.name: file_sha256(f) for f in files})
 
 
 # ---- steps built in Python -------------------------------------------------------
@@ -526,7 +521,7 @@ class PythonExperiments:
         return "; ".join(n for n in notes if n) or None
 
     def output_hash(self, out: Path) -> str:
-        return digest({f.name: _sha256(f) for f in sorted(out.glob("*.jsonl"))
+        return digest({f.name: file_sha256(f) for f in sorted(out.glob("*.jsonl"))
                        if not f.name.endswith((".events.jsonl",
                                                ".manifest.jsonl"))})
 
@@ -560,6 +555,6 @@ class FunctionStep:
         self.fn(upstream, out)
 
     def output_hash(self, out: Path) -> str:
-        return digest({p.relative_to(out).as_posix(): _sha256(p)
+        return digest({p.relative_to(out).as_posix(): file_sha256(p)
                        for p in sorted(out.rglob("*"))
                        if p.is_file() and p.name != FINISHED})
