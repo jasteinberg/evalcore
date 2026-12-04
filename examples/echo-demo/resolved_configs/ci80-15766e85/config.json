@@ -1,0 +1,54 @@
+{
+  "analyses": {
+    "summary": {
+      "alpha": 0.2,
+      "by": null,
+      "floor": null,
+      "higher_is_better": true,
+      "label": null,
+      "method": "bca",
+      "metric": "correct",
+      "n_boot": 5000,
+      "seed": 0,
+      "type": "summary"
+    }
+  },
+  "backend": {
+    "latency": 0.0,
+    "type": "echo"
+  },
+  "grid": {
+    "model": [
+      "echo"
+    ]
+  },
+  "inputs": {
+    "task.path": "f4ae85ae199236b0bdd4e0b8b1577fefbf9f2829fff417a570faeb2f6151493a"
+  },
+  "options": {
+    "attempts": 5,
+    "batch_size": null,
+    "cache_dir": null,
+    "calibrate_n": 5,
+    "calibration_max_age_h": 24.0,
+    "confirm": false,
+    "dry_run_only": false,
+    "events": true,
+    "limit": null,
+    "max_cost": null,
+    "prices": null,
+    "recalibrate": false,
+    "resume": true,
+    "retry_errors": true,
+    "workers": null
+  },
+  "repeats": 2,
+  "tags": {},
+  "task": {
+    "corpus": null,
+    "mapping": null,
+    "name": null,
+    "path": "tasks.jsonl",
+    "type": "file"
+  }
+}
