@@ -55,7 +55,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .build import BUILD_JSON, CONFIGS, IN_BUILD_ENV, STORE_ENV, CodeSpec, rebuild
+from .build import BUILD_JSON, CONFIGS, IN_BUILD_ENV, CodeSpec, rebuild
 from .config import input_files
 from .core.backends.http import API_KEY_ENV
 from .core.records import read_jsonl, utc_now, write_text_atomic
@@ -354,37 +354,3 @@ def _check_one(name: str, rec: Mapping[str, Any], exp: Path,
                     problems.append(f"{name}: {config}/{step} reran to "
                                     f"another output")
     return problems
-
-
-def add_commands(sub: Any) -> None:
-    e = sub.add_parser("export", help="export finished experiments")
-    e.add_argument("dirs", nargs="+", type=Path)
-    e.add_argument("--to", required=True, type=Path)
-    e.add_argument("--with-cache", action="store_true")
-    c = sub.add_parser("check-release", help="rebuild an export from the "
-                       "public repos and check every key and output")
-    c.add_argument("export", type=Path)
-    c.add_argument("--code", action="append", required=True,
-                   metavar="NAME=REPO@REF")
-    c.add_argument("--work", required=True, type=Path)
-    c.add_argument("--rerun", action="append", default=[], metavar="STEP")
-    e.add_argument("--store", help=f"store root (else ${STORE_ENV})")
-
-
-def run_command(a: Any, store: Store | None) -> int:
-    if a.cmd == "export":
-        assert store is not None
-        rec = export(a.dirs, a.to, store, a.with_cache)
-        n = sum(len(v) for r in rec["experiments"].values()
-                for v in r["steps"].values())
-        print(f"exported {len(rec['experiments'])} experiment(s), {n} step "
-              f"outputs, {rec['cache_entries']} cache entries, to {a.to}")
-        return 0
-    problems = check_release(a.export, [CodeSpec(c) for c in a.code], a.work,
-                             a.rerun)
-    for p in problems:
-        print("FAIL", p)
-    print("release check passed" if not problems else
-          f"release check failed: {len(problems)} problem(s)")
-    return 0 if not problems else 1
-
