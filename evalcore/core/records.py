@@ -27,7 +27,6 @@ import pandas as pd
 from .spec import Unit
 
 MANIFEST_SUFFIX = ".manifest.jsonl"
-STATUSES = ("ok", "error", "tool_error", "truncated", "unparsed")
 
 _MANIFEST_LOCK = threading.Lock()
 

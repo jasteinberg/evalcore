@@ -776,8 +776,8 @@ class HFBackend(Backend):
                     repetition_penalty=p.get("repetition_penalty", 1.0),
                     **extra)
                 new = gen[:, enc["input_ids"].shape[1]:]
-                texts = [t for t in self.tok.batch_decode(
-                    new, skip_special_tokens=True)]
+                texts = list(self.tok.batch_decode(
+                    new, skip_special_tokens=True))
                 # Cut, not finished: the row used the whole budget without
                 # emitting a stop token.  generate() fills a finished row
                 # with pad after its eos, so a row holding any eos or pad id
