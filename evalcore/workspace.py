@@ -73,7 +73,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import from_config, input_files
-from .core.records import write_text_atomic
+from .core.records import SINK, write_text_atomic
 from .core.spec import digest
 from .pipeline import Experiment
 from .registry import ConfigError
@@ -86,7 +86,6 @@ __all__ = ["REQUIRED", "Resolved", "build", "canonical_json",
 RESOLVED = "resolved_configs"
 INDEX = "index.json"
 CONFIG_JSON = "config.json"
-SINK = "rows.jsonl"
 HASH_LEN = 8
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 

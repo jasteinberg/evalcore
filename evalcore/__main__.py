@@ -43,6 +43,10 @@ def main(argv: list[str] | None = None) -> int:
     m = sub.add_parser("merge", help="combine a sharded run, then analyse it")
     m.add_argument("config")
     m.add_argument("--shards", type=int, required=True, metavar="N")
+    for p in (r, m):
+        p.add_argument("--out", metavar="PATH",
+                       help="where the run's outputs go, in place of the "
+                            "config's out: a directory, or a .jsonl sink")
     s = sub.add_parser("summarize", help="summarise a sink's event log")
     s.add_argument("sink")
     ls = sub.add_parser("list", help="registered components and their keys")
@@ -69,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "summarize":
         print(format_summary(summarize_events(a.sink)))
         return 0
-    exp = from_config(a.config)
+    exp = from_config(a.config, out=a.out)
     if a.cmd == "merge":
         res = exp.merge(a.shards)
         print(f"merged {a.shards} shards into {exp.out}: "

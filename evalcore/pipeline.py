@@ -38,6 +38,7 @@ from .core.events import events_path, summarize_events
 from .core.records import (
     SinkState,
     manifest_path,
+    sink_path,
     to_frame,
     utc_now,
     write_text_atomic,
@@ -334,7 +335,7 @@ class Experiment:
     task: Task
     backend: Backend
     cells: Sequence[Cell]
-    out: str | Path
+    out: str | Path       # the sink (x.jsonl) or a directory for it (records.sink_path)
     repeats: int = 1
     metric: str | None = None              # shorthand: attrition + summary
     analyses: Mapping[str, Analysis] | None = None
@@ -357,7 +358,7 @@ class Experiment:
     STAGES = ("calibrate", "dry_run", "execute", "analyse", "report")
 
     def __post_init__(self) -> None:
-        self.out = Path(self.out)
+        self.out = sink_path(self.out)
         self.out.parent.mkdir(parents=True, exist_ok=True)
         self.backend.identity()             # refuse an unidentified backend now
         if self.unit_list is not None:

@@ -1,6 +1,6 @@
 """An Experiment from a JSON file: the route for runs that need no code.
 
-    {"out": "runs/add_d2.jsonl",
+    {"out": "runs/add_d2/",
      "task":    {"type": "arithmetic", "digits": 2, "n_items": 512},
      "backend": {"type": "hf", "model": "EleutherAI/pythia-70m"},
      "grid":    {},
@@ -508,7 +508,8 @@ def _check_inputs(given: Any, found: Mapping[str, str]) -> None:
 
 
 def from_config(source: str | Path | Mapping[str, Any], *,
-                base: Path | None = None) -> Experiment:
+                base: Path | None = None,
+                out: str | Path | None = None) -> Experiment:
     """An Experiment from a config file or dict (see the module docstring).
 
     A file's relative inputs (a file task's path and corpus, .py plugins)
@@ -522,7 +523,10 @@ def from_config(source: str | Path | Mapping[str, Any], *,
     argument its factory took, defaults included, and repeats, tags and
     the full options written out.  The run writes it beside the sink, so
     a run records what it ran even after a default changes in the code,
-    and the file is itself a config that rebuilds the same job."""
+    and the file is itself a config that rebuilds the same job.
+
+    `out`, when given, replaces the config's "out" (the command line's
+    --out), and the resolved config records the value used."""
     if isinstance(source, (str, Path)):
         if base is not None:
             raise ConfigError("base: a config file's inputs are found beside "
@@ -535,6 +539,8 @@ def from_config(source: str | Path | Mapping[str, Any], *,
             cfg = json.loads(json.dumps(dict(source)))
         except TypeError as exc:
             raise ConfigError(f"config: not JSON ({exc})") from exc
+    if out is not None:
+        cfg["out"] = str(out)
     if base is not None:
         _inputs_beside(cfg, base)
     with recording() as rec:

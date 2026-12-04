@@ -31,6 +31,18 @@ MANIFEST_SUFFIX = ".manifest.jsonl"
 _MANIFEST_LOCK = threading.Lock()
 
 
+SINK = "rows.jsonl"
+
+
+def sink_path(out: str | Path) -> Path:
+    """The sink a run's `out` names.  A path ending in .jsonl is the sink,
+    and every other output is written beside it (`<out>.manifest.jsonl`,
+    `<out>.run.json`, ...).  Any other path names a directory, and the
+    sink is `<out>/rows.jsonl`, the layout of a store entry."""
+    out = Path(out)
+    return out if out.suffix == ".jsonl" else out / SINK
+
+
 def utc_now(timespec: str = "seconds") -> str:
     """The current UTC time in ISO 8601, the one timestamp format every file
     written here uses."""
