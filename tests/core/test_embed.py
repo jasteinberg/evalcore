@@ -203,3 +203,23 @@ def test_a_rate_limit_is_retried_and_a_bad_request_stops():
         400, json={"error": {"message": "bad model"}}))
     with pytest.raises(RuntimeError, match="bad model"):
         bad.embed(["x"])
+
+
+def test_hf_identity_names_every_weight_dtype():
+    """A partly bfloat16 model is not its float32 twin: every parameter's
+    dtype is named, sorted.  A model of one dtype is named by that dtype
+    alone ("torch.float32", the string `model.dtype` gives), so its
+    identity is what it was before every parameter counted."""
+    torch, MeanEncoder, EmbedTok = toy_hf()
+    whole = MeanEncoder()
+    assert HFEmbedder(whole, EmbedTok()).identity()["dtype"] == "torch.float32"
+    mixed = MeanEncoder()                           # float32, plus one
+    mixed.extra = torch.nn.Linear(2, 2).to(torch.bfloat16)   # bfloat16 layer
+    assert (HFEmbedder(mixed, EmbedTok()).identity()["dtype"]
+            == "torch.bfloat16,torch.float32")
+
+
+def test_a_model_without_parameters_has_no_dtype():
+    from evalcore.core.backends.base import weight_dtypes
+    with pytest.raises(ValueError, match="no parameters"):
+        weight_dtypes(object())

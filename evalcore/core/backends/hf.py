@@ -31,6 +31,7 @@ from .base import (
     refuse_dropped,
     require,
     unread_params,
+    weight_dtypes,
 )
 from .probe import FunctionProbe, Probe
 
@@ -420,7 +421,7 @@ class HFBackend(Backend):
         some tests pass as `model=None`."""
         if self.model is None:
             return None
-        return ",".join(sorted({str(p.dtype) for p in self.model.parameters()}))
+        return weight_dtypes(self.model)
 
     def _eos_ids(self) -> set[int]:
         """Token ids that end a generation: the tokenizer's eos and every id

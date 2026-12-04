@@ -34,7 +34,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from .backends.base import Fatal, Transient, _retrying, checkpoint
+from .backends.base import Fatal, Transient, _retrying, checkpoint, weight_dtypes
 from .backends.http import API_KEY_ENV, BASE_URLS, auth_headers
 from .records import write_atomic
 from .spec import digest
@@ -155,22 +155,6 @@ def _on_device(model: Any, device: Any, enc: Mapping[str, Any]
     return {k: v.to(dev) for k, v in enc.items()}
 
 
-def _dtype(model: Any) -> str:
-    """The weights' dtype, which changes the vectors (bfloat16 keeps 8
-    mantissa bits to float32's 24), so it is part of the identity.  A
-    transformers model has `.dtype`.  For a bare torch module it is the
-    dtype of its first parameter.  A model with neither is refused rather
-    than given an identity that would let two precisions share cache
-    entries."""
-    dt = getattr(model, "dtype", None)
-    if dt is None and hasattr(model, "parameters"):
-        dt = next(iter(model.parameters())).dtype
-    if dt is None:
-        raise ValueError(f"cannot tell the dtype of {type(model).__name__}: "
-                         f"give it a `.dtype` or parameters")
-    return str(dt)
-
-
 class HFEmbedder(Embedder):
     """A transformers model's final hidden states, pooled.
 
@@ -202,7 +186,7 @@ class HFEmbedder(Embedder):
 
     def identity(self) -> dict[str, Any]:
         return {"embedder": "hf", **checkpoint(self.model),
-                "dtype": _dtype(self.model),
+                "dtype": weight_dtypes(self.model),
                 "pooling": self.pooling, "prefixes": self.prefixes,
                 "max_length": self.max_length}
 

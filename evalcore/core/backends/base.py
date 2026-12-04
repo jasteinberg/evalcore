@@ -270,6 +270,23 @@ def checkpoint(model: Any) -> dict[str, Any]:
                               None)}
 
 
+def weight_dtypes(model: Any) -> str:
+    """The dtypes of a local model's parameters, sorted and comma-joined
+    ("torch.bfloat16", or several for a partly quantised model).  The
+    dtype changes the outputs (bfloat16 keeps 8 mantissa bits to
+    float32's 24), so it is part of an identity.  Every parameter counts:
+    `model.dtype` names one, and a mixed-precision model would share
+    cache entries with its full-precision twin.  A model without
+    parameters is refused rather than given an identity that would let
+    two precisions share entries."""
+    dts = sorted({str(p.dtype) for p in model.parameters()}) if hasattr(
+        model, "parameters") else []
+    if not dts:
+        raise ValueError(f"cannot tell the dtype of {type(model).__name__}: "
+                         f"it has no parameters")
+    return ",".join(dts)
+
+
 def qualified_name(fn: Any) -> str:
     """`module.qualname` of a function or callable object, the identity of
     a backend or probe defined by one.  Editing the body keeps the name, so
