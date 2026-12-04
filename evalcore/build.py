@@ -65,7 +65,7 @@ from typing import Any
 
 from .core.records import utc_now, write_atomic
 from .core.spec import digest
-from .pipeline import GIT_LOCAL_ENV, _git_env  # noqa: F401 (re-exported)
+from .provenance import _git_env
 from .registry import ConfigError
 from .steps import Store, broken_links, format_plan, link, run_steps
 

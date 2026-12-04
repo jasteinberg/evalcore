@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from evalcore.build import GIT_LOCAL_ENV
+from evalcore.provenance import GIT_LOCAL_ENV
 
 PACKAGE = Path(__file__).resolve().parents[2] / "evalcore"
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -25,7 +25,7 @@ def configs():
 '''
 def clean_env() -> dict[str, str]:
     """The environment without git's repository-locating variables, which
-    a git hook running this suite exports (see build.GIT_LOCAL_ENV)."""
+    a git hook running this suite exports (see provenance.GIT_LOCAL_ENV)."""
     return {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV}
 
 

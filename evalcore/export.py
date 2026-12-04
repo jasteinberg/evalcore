@@ -55,9 +55,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .build import BUILD_JSON, CONFIGS, IN_BUILD_ENV, CodeSpec, _git_env, rebuild
+from .build import BUILD_JSON, CONFIGS, IN_BUILD_ENV, CodeSpec, rebuild
 from .config import input_files
 from .core.records import read_jsonl, utc_now, write_atomic
+from .provenance import _git_env
 from .registry import ConfigError
 from .steps import FINISHED, STEPS_JSON, Store
 from .workspace import current_configs

@@ -18,7 +18,7 @@ import pytest
 
 import evalcore
 from evalcore.config import ConfigError, from_config
-from evalcore.pipeline import provenance, source_digest
+from evalcore.provenance import provenance, source_digest
 
 pytestmark = pytest.mark.filterwarnings("ignore:.*carry caveats:RuntimeWarning")
 
