@@ -73,7 +73,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import from_config, input_files
-from .core.records import write_atomic
+from .core.records import write_text_atomic
 from .core.spec import digest
 from .pipeline import Experiment
 from .registry import ConfigError
@@ -342,10 +342,6 @@ def _read_index(root: Path) -> dict[str, dict[str, Any]]:
     return index
 
 
-def _write_text(path: Path, text: str) -> None:
-    write_atomic(path, lambda tmp: tmp.write_text(text))
-
-
 def write_resolved(exp_dir: Path, resolved: Iterable[Resolved]
                    ) -> dict[str, list[str]]:
     """Write each resolved config to resolved_configs/<name>-<hash>/ and
@@ -372,7 +368,7 @@ def write_resolved(exp_dir: Path, resolved: Iterable[Resolved]
                                   f"it was edited by hand")
         else:
             f.parent.mkdir(exist_ok=True)
-            _write_text(f, text)
+            write_text_atomic(f, text)
         entry = index.setdefault(r.name, {"history": []})
         if entry.get("current") == r.hash:
             report["unchanged"].append(r.name)
@@ -385,7 +381,7 @@ def write_resolved(exp_dir: Path, resolved: Iterable[Resolved]
         if name not in produced and "current" in entry:
             del entry["current"]
             report["dropped"].append(name)
-    _write_text(root / INDEX,
+    write_text_atomic(root / INDEX,
                 json.dumps(dict(sorted(index.items())), indent=2) + "\n")
     return {k: sorted(v) for k, v in report.items()}
 

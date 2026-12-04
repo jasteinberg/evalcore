@@ -48,6 +48,7 @@ from .records import (
     read_manifest,
     to_frame,
     write_atomic,
+    write_text_atomic,
 )
 
 
@@ -196,8 +197,8 @@ def combine_shards(out: str | Path, n: int) -> Path:
     # the digest below would never match the file again
     data = rows.encode()
     write_atomic(out, lambda tmp: tmp.write_bytes(data))
-    write_atomic(manifest_path(out), lambda tmp: tmp.write_text("".join(plan)))
-    write_atomic(mark, lambda tmp: tmp.write_text(json.dumps(
+    write_text_atomic(manifest_path(out), "".join(plan))
+    write_text_atomic(mark, json.dumps(
         {"n": n, "shards": [p.name for p in paths if p.exists()],
-         "sha256": hashlib.sha256(data).hexdigest()})))
+         "sha256": hashlib.sha256(data).hexdigest()}))
     return out

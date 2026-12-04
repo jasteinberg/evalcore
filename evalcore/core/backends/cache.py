@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ..records import write_atomic
+from ..records import write_text_atomic
 
 
 class Cache:
@@ -56,4 +56,4 @@ class Cache:
         p.parent.mkdir(parents=True, exist_ok=True)
         # two workers can hold one key at once, and write_atomic says why that
         # needs a unique temp
-        write_atomic(p, lambda tmp: tmp.write_text(json.dumps(payload)))
+        write_text_atomic(p, json.dumps(payload))

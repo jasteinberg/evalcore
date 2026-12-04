@@ -55,6 +55,12 @@ def write_atomic(path: Path, write: Callable[[Path], object],
     os.replace(tmp, path)
 
 
+def write_text_atomic(path: Path, text: str) -> None:
+    """`write_atomic` of a text file: `path` holds `text` whole, or its
+    previous content."""
+    write_atomic(path, lambda tmp: tmp.write_text(text))
+
+
 class SinkState:
     """What a sink already holds, read without opening it for writing:
     for each unit_id its LAST row's request_key (None for rows written

@@ -47,7 +47,7 @@ from .core.records import (
     manifest_path,
     to_frame,
     utc_now,
-    write_atomic,
+    write_text_atomic,
 )
 from .core.runner import Plan, execute, plan, rendered
 from .core.shards import check_shard, combine_shards, shard_of, shard_path
@@ -126,7 +126,7 @@ def calibrate_stage(exp: Experiment, res: Results) -> None:
         cal = calibrate(exp.backend, sample, n=exp.options.calibrate_n)
         # shards may share this file: replace it whole, never half-written
         text = json.dumps(cal.to_dict(), indent=1)
-        write_atomic(path, lambda tmp: tmp.write_text(text))
+        write_text_atomic(path, text)
     res.calibration = cal
     derived = derive(cal)
     o = exp.options
@@ -699,13 +699,12 @@ def read_marker(path: Path) -> dict[str, Any] | None:
 def write_marker(path: Path, record: Mapping[str, Any]) -> None:
     """Replace the marker atomically: write a sibling, then rename over it,
     so a reader sees the old record or the new one, never half of one."""
-    write_atomic(path, lambda tmp: tmp.write_text(
-        json.dumps(dict(record), indent=1, default=str)))
+    write_text_atomic(path, json.dumps(dict(record), indent=1, default=str))
 
 
 def _write_beside(exp: Experiment, name: str, text: str) -> str:
     path = exp.path(name)
-    write_atomic(path, lambda tmp: tmp.write_text(text))
+    write_text_atomic(path, text)
     return str(path)
 
 
