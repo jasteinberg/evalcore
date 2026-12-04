@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import importlib.metadata
 import json
 import os
 import platform
@@ -64,7 +63,7 @@ from typing import Any
 
 from .core.records import utc_now, write_text_atomic
 from .core.spec import digest, file_sha256
-from .provenance import _git_env
+from .provenance import _git_env, distributions
 from .registry import ConfigError
 from .steps import Store, broken_links, format_plan, link, run_steps
 
@@ -172,10 +171,7 @@ def _pin(spec: CodeSpec, store: Store) -> dict[str, Any]:
 
 def _environment() -> dict[str, Any]:
     return {"python": platform.python_version(),
-            "distributions": dict(sorted(
-                (d.metadata["Name"], d.version)
-                for d in importlib.metadata.distributions()
-                if d.metadata["Name"]))}
+            "distributions": dict(distributions())}
 
 
 def _build_record(code: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:

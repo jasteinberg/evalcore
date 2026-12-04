@@ -88,7 +88,7 @@ def checkout(pkg: Path = PACKAGE) -> dict[str, Any]:
 
 
 @functools.cache
-def _distributions() -> dict[str, str]:
+def distributions() -> dict[str, str]:
     """Every installed distribution's version (fixed for a process)."""
     return dict(sorted((d.metadata["Name"], d.version)
                        for d in importlib.metadata.distributions()
@@ -146,4 +146,4 @@ def provenance(pkg: Path = PACKAGE) -> dict[str, Any]:
             "diff": diff, "script": _script(),
             "python": platform.python_version(), "platform": platform.platform(),
             "versions": versions,
-            "distributions": _distributions()}
+            "distributions": distributions()}
