@@ -259,13 +259,18 @@ def _say(stream: TextIO | None, msg: str, *, warning: bool = False) -> None:
     print(f"[run] {msg}", file=stream, flush=True)
 
 
+def _warn_unreadable(stream: TextIO | None, n: int, out: str | Path) -> None:
+    """The warning for `n` sink lines that did not parse: their units are
+    re-run."""
+    _say(stream, f"WARNING {n} unreadable line(s) in {str(out)!r} (a write "
+         f"interrupted by a crash?). Their units will be re-run", warning=True)
+
+
 def _report_plan(p: Plan, out: str | Path, stream: TextIO | None) -> None:
     def say(msg: str, warning: bool = False) -> None:
         _say(stream, msg, warning=warning)
     if p.unreadable:
-        say(f"WARNING {p.unreadable} unreadable line(s) in {str(out)!r} (a "
-            f"write interrupted by a crash?). Their units will be re-run",
-            warning=True)
+        _warn_unreadable(stream, p.unreadable, out)
     if p.stale:
         say(f"{p.stale} finished units were made from a different request "
             f"(prompt, item, backend or its defaults changed, or a local "
@@ -604,10 +609,7 @@ class Runner:
         if start is None:
             start = {"incremental": True}
             if self.state.unreadable:
-                _say(self.stream, f"WARNING {self.state.unreadable} "
-                     f"unreadable line(s) in {str(out)!r} (a write "
-                     f"interrupted by a crash?). Their units will be re-run",
-                     warning=True)
+                _warn_unreadable(self.stream, self.state.unreadable, out)
         self.ctx.emit("run_start", **start, workers=self.workers,
                       batch_size=self.batch_size, backend=type(b).__name__,
                       identity=digest(b.identity()), out=str(out))
