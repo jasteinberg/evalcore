@@ -1210,6 +1210,10 @@ prints. `--force STEP` reruns a step in an empty entry, keeps the previous
 one as `<entry>.replaced-<time>` (`-<n>` added if that name is taken), and
 the cache serves every row that was ok. An entry several configs share
 reruns once per invocation, by the first config that names the step.
+`--force CONFIG/STEP` reruns one config's step. It is refused when that
+config shares the step's output with a config that has already used it in
+the same invocation, since the rerun would replace the output under that
+config's later steps.
 
 An input `"c/s"` reads step `s` of config `c`, for example a judge panel
 over the runs of several conditions. A `config.py` that defines
@@ -1227,8 +1231,10 @@ python -m evalcore ws new experiments/e1 --code evalcore=../evalcore@main \
 python -m evalcore ws run experiments/e1 --dry-run     # keys and status, no call
 python -m evalcore ws run experiments/e1               # run what is not done
 python -m evalcore ws run experiments/e1 --link        # link finished outputs only
-python -m evalcore ws run experiments/e1 --force analyse    # rerun a step
+python -m evalcore ws run experiments/e1 --force analyse    # rerun a step, every config
+python -m evalcore ws run experiments/e1 --force ci95/analyse   # one config's step
 python -m evalcore ws rebuild experiments/e1 --code evalcore=../evalcore@<ref>
+python -m evalcore ws rebuild experiments/e1            # record the current environment
 python -m evalcore ws install-configs experiments/e1 [--force]
 python -m evalcore ws new experiments/e2 --from experiments/e1 --code ... --template evalcore
 ```
@@ -1241,8 +1247,11 @@ clean at its commit. It then runs itself again in a fresh process, in the
 experiment directory, with the worktrees first on `PYTHONPATH`, and refuses
 to go on unless every package of the build imports from its worktree. An
 editable install of the same package would otherwise be imported
-silently. `ws rebuild` re-pins repos and moves the previous build into
-`build.json`'s history. Rebuilding reruns nothing by itself.
+silently. It also refuses a Python or installed distributions other than
+those `build.json` records, naming each change. `ws rebuild` re-pins the
+repos given and records the current environment (with no `--code`, only
+the environment), and moves the previous build into `build.json`'s
+history. Rebuilding reruns nothing by itself.
 
 `ws install-configs` brings `configs/` up to the build's template and
 records the new template in `SOURCE.json`. Per file:
