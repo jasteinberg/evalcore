@@ -22,6 +22,7 @@ from .base import (
     Response,
     ToolSpec,
     Transient,
+    answer_forms,
     answer_read,
     merge_params,
     positive_int,
@@ -605,14 +606,15 @@ class HTTPBackend(Backend):
             raise Fatal("the reply has no top_logprobs for its first token")
         top = content[0]["top_logprobs"]
         logp: list[float | None] = []
-        for a in req.answers or ():
+        forms = answer_forms(req.answers or ())
+        for a in (f for c in forms for f in c):
             hits = [float(t["logprob"]) for t in top if t["token"] == a]
             if len(hits) > 1:
                 raise Fatal(f"{len(hits)} of the top tokens have the text of "
                             f"answer {a!r}")
             logp.append(hits[0] if hits else None)
         return Response(req.unit_id, text=None, meta={
-            **answer_read(logp),
+            **answer_read(logp, forms),
             "answer_top": {"tokens": [t["token"] for t in top],
                            "logp": [float(t["logprob"]) for t in top]},
             "in_tokens": meta.get("in_tokens"), "truncated": False,

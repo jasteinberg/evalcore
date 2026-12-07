@@ -26,6 +26,7 @@ from .base import (
     Fatal,
     Request,
     Response,
+    answer_forms,
     answer_read,
     checkpoint,
     decode_signature,
@@ -728,7 +729,9 @@ class HFBackend(Backend):
         return ids[len(p_ids):]
 
     def _answer_ids(self, req: Request) -> tuple[list[int], list[list[int]]]:
-        """The prompt's token ids and each answer's, in the order given.
+        """The prompt's token ids and each form's, in the order of the
+        flattened classes (`answer_forms`): an answer given as a string is
+        its one form.  "Answer" below means a form.
 
         Each answer is tokenised jointly with the prompt and checked at the
         join (`_continuation_ids`), the rule a target follows, so an
@@ -750,14 +753,14 @@ class HFBackend(Backend):
         if not p_ids:
             raise Fatal("an answers read needs a non-empty prompt")
         seqs = []
-        for a in req.answers or ():
+        names = [f for c in answer_forms(req.answers or ()) for f in c]
+        for a in names:
             seq = self._continuation_ids(prompt, p_ids, a, "answer")
             back = "".join(self._pieces(p_ids, seq))
             if back != a:
                 raise Fatal(f"answer {a!r} tokenises to {seq}, which decodes "
                             f"back as {back!r}")
             seqs.append(seq)
-        names = list(req.answers or ())
         for i, s in enumerate(seqs):
             for j, u in enumerate(seqs):
                 if i != j and len(s) < len(u) and u[:len(s)] == s:
@@ -940,8 +943,11 @@ class HFBackend(Backend):
     def _answer_batch(self, reqs: Sequence[Request]) -> list[Response]:
         r"""The probability of each of a request's `answers`.
 
-        Answer a is the token sequence t_1..t_m (`_answer_ids`).  With p
-        the softmax over the FULL vocabulary,
+        Answer a is the token sequence t_1..t_m (`_answer_ids`).  An answer
+        given as a class of forms ("4", " 4") reads each form so and sums
+        their probabilities (`answer_read`), and `answer_ids`,
+        `answer_tokens` list the forms.  With p the softmax over the FULL
+        vocabulary,
 
             answer_logp[a] = log P(a) = sum_j log p(t_j | prompt, t_<j),
             answer_mass    = sum_a P(a),     answer_leakage = 1 - answer_mass,
@@ -1005,7 +1011,7 @@ class HFBackend(Backend):
                               for j, t in enumerate(s))
                     for s, f in zip(seqs, rows, strict=True)]
             try:
-                read = answer_read(logp)
+                read = answer_read(logp, answer_forms(reqs[i].answers or ()))
             except Fatal as exc:
                 out[i] = Response(reqs[i].unit_id, error=f"fatal: {exc}")
                 continue

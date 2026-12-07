@@ -524,3 +524,114 @@ def test_the_date_check_reads_a_system_branch_and_accepts_a_pinned_date():
     # pinned to today is pinned
     HFBackend(None, TemplateTok(source=src, today=today),
               chat_template_kwargs={"date_string": today})
+
+
+# --- answers as classes of forms ("4" and " 4") -------------------------------
+
+PICK = [{"role": "user", "content": "Pick a number."}]
+
+
+def test_a_class_sums_its_forms_on_the_hand_table():
+    """Classes {4, 11} and {10}.  Off the table: P(4) = 0.2, P(11) =
+    0.5 * 0.1, P(10) = 0.5 * 0.4, so P({4, 11}) = 0.25, P({10}) = 0.2,
+    mass 0.45, law [5/9, 4/9]."""
+    tok = CharTok()
+    be = HFBackend(KeepTableLM(tok, keep=True), tok, device="cpu")
+    r = be.complete_batch([user("u", "q=", answers=[["4", "11"], "10"])])[0]
+    assert r.ok, r.error
+    m = r.meta
+    assert m["answer_logp"] == pytest.approx([math.log(0.25), math.log(0.2)],
+                                             abs=1e-6)
+    assert m["answer_mass"] == pytest.approx(0.45, abs=1e-6)
+    assert m["answer_law"] == pytest.approx([5 / 9, 4 / 9], abs=1e-6)
+    assert m["answer_forms"] == ["4", "11", "10"]
+    assert m["answer_class"] == [0, 0, 1]
+    assert m["answer_form_logp"] == pytest.approx(
+        [math.log(0.2), math.log(0.05), math.log(0.2)], abs=1e-6)
+    assert m["answer_tokens"] == [["4"], ["1", "1"], ["1", "0"]]
+
+
+def test_plain_answers_have_no_form_keys():
+    tok = CharTok()
+    be = HFBackend(KeepTableLM(tok, keep=True), tok, device="cpu")
+    m = be.complete_batch([user("u", "q=", answers=["4", "10"])])[0].meta
+    assert not {"answer_forms", "answer_class", "answer_form_logp"} & set(m)
+
+
+def test_a_class_agrees_with_teacher_forcing_each_form():
+    """log P({" 46", "5"}) = log(exp(sum_logp(" 46")) + exp(sum_logp("5")))
+    from two target requests, on a tiny Qwen2."""
+    tok = CharTok()
+    be = HFBackend(tiny_qwen(len(tok.vocab), 2, 32), tok, device="cpu")
+    p = "12 + 34 ="
+    r = be.complete(user("a", p, answers=[[" 46", "5"], " 47"]))
+    t = [be.complete(user(f, p, target=f)).meta["sum_logp"]
+         for f in (" 46", "5", " 47")]
+    assert r.meta["answer_logp"] == pytest.approx(
+        [math.log(math.exp(t[0]) + math.exp(t[1])), t[2]], abs=TOL)
+
+
+def test_a_form_that_is_a_prefix_of_another_is_refused_across_classes():
+    tok = CharTok()
+    be = HFBackend(KeepTableLM(tok, keep=True), tok, device="cpu")
+    r = be.complete_batch([user("u", "q=", answers=[["4", "1"], "10"])])[0]
+    assert not r.ok and "proper prefix" in r.error
+
+
+@pytest.mark.parametrize("answers, needle", [
+    ([["4", "4 "], "5"], None),
+    ([[], "5"], "empty class"),
+    ([["4", " 4"], ["5", " 4"]], "repeats"),
+    ([["4", 4], "5"], "non-empty string"),
+    ([["4", " 4"]], "at least two")])
+def test_classes_are_checked(answers, needle):
+    from evalcore.core.backends.base import answers_problem
+    why = answers_problem(answers)
+    assert why is None if needle is None else needle in why
+
+
+def test_class_keys():
+    """Plain strings keep the key they had at 870ed88 (computed there); a
+    class of one is keyed as its form; a class moves the key."""
+    assert Request("u", PICK, {}, answers=["4", "5"]).cache_key \
+        == "dc72db82272b5224d0bcb364495a303e"
+    assert Request("u", PICK, {}, answers=["4", " 4"]).cache_key \
+        == "3e02b35c1120c560c7bf7b6f6b0b1ad2"
+    assert Request("u", PICK, {}, answers=[("4",), ["5"]]).cache_key \
+        == "dc72db82272b5224d0bcb364495a303e"
+    assert Request("u", PICK, {}, answers=[["4", " 4"], ["5", " 5"]]
+                   ).cache_key not in {"dc72db82272b5224d0bcb364495a303e",
+                                       "3e02b35c1120c560c7bf7b6f6b0b1ad2"}
+
+
+def test_leading_space_forms():
+    from evalcore import leading_space_forms
+    assert leading_space_forms(["4", "A"]) == [("4", " 4"), ("A", " A")]
+    for bad in ([" 4", "5"], ["", "5"], [4, 5]):
+        with pytest.raises(ValueError, match="no leading whitespace"):
+            leading_space_forms(bad)
+
+
+@pytest.mark.parametrize("name, kw, split, major", FAMILIES,
+                         ids=[f[0].split("/")[1] for f in FAMILIES])
+def test_leading_space_forms_on_each_family(monkeypatch, name, kw, split,
+                                            major):
+    """Every family reads both forms of 4..16 as distinct sequences after
+    its generation prompt, except Phi-4-mini, whose <|assistant|> strips
+    the whitespace after it (" 4" encodes as "4"): refused there."""
+    if int(transformers_version().split(".")[0]) < major:
+        pytest.skip(f"{name}'s tokenizer needs transformers >= {major}")
+    from evalcore import leading_space_forms
+    from evalcore.core.backends import Fatal
+    tok = cached_tokenizer(monkeypatch, name)
+    messages = SYSTEM_AND_USER[1:] if "gemma-2" in name else SYSTEM_AND_USER
+    be = HFBackend(None, tok, device="cpu", chat_template_kwargs=kw)
+    req = Request("u", messages, answers=leading_space_forms(NUMBERS))
+    if "Phi-4" in name:
+        with pytest.raises(Fatal, match="decodes back as '4'"):
+            be._answer_ids(req)
+        return
+    p_ids, seqs = be._answer_ids(req)
+    flat = [f for c in leading_space_forms(NUMBERS) for f in c]
+    assert ["".join(be._pieces(p_ids, s)) for s in seqs] == flat
+    assert len({tuple(s) for s in seqs}) == len(seqs)

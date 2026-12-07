@@ -124,7 +124,7 @@ from .core.search import (
 from .core.shards import merge_shards, shard_from_env, shard_from_k8s, shard_path
 from .core.spec import Cell, Item, Unit, canonical, digest, grid, units
 from .core.tools import Tool, ToolContext, ToolInputError, ToolUnavailable
-from .evaluation.answers import sampled_answer_law
+from .evaluation.answers import leading_space_forms, sampled_answer_law
 from .evaluation.attrition import attrition
 from .evaluation.baselines import (
     floors,
@@ -200,6 +200,7 @@ __all__ = [  # noqa: RUF022 - grouped by layer, for readers
     "icc1", "effective_n", "wilson_interval", "mcnemar_exact",
     "benjamini_hochberg", "holm", "summarize", "attrition",
     "sampled_answer_law",
+    "leading_space_forms",
     # curves
     "axis_curves", "axis_data", "axis_bootstrap", "value_curves", "crossing",
     "composition", "susceptibility", "subsampled_sharpness", "explode_tokens",

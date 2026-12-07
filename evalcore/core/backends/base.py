@@ -78,7 +78,7 @@ class Request:
     tools: Sequence[Mapping[str, Any]] | None = None
     input_ids: Sequence[int] | None = None
     candidates: Sequence[int] | None = None
-    answers: Sequence[str] | None = None
+    answers: Sequence[str | Sequence[str]] | None = None
     repeat: int = 0
     item_id: str | None = None
 
@@ -95,7 +95,10 @@ class Request:
         if self.candidates is not None:
             key["cands"] = [int(i) for i in self.candidates]
         if self.answers is not None:
-            key["answers"] = [str(a) for a in self.answers]
+            # a class of one form is keyed as the form, so a request of
+            # plain strings keeps the key it had before classes existed
+            key["answers"] = [f[0] if len(f) == 1 else list(f)
+                              for f in answer_forms(self.answers)]
         return digest(key)
 
 
@@ -291,9 +294,24 @@ class Backend:
         pass
 
 
-def answer_read(logp: Sequence[float | None]) -> dict[str, Any]:
-    r"""The forced-choice read from log P(a) of each answer, in the order
-    given: None for an answer the backend could not read, never imputed.
+def answer_read(form_logp: Sequence[float | None],
+                forms: Sequence[tuple[str, ...]]) -> dict[str, Any]:
+    r"""The forced-choice read from log P(f) of each form f, in the order of
+    the flattened `forms` (`answer_forms`): None for a form the backend
+    could not read, never imputed.
+
+    An answer a is a class of forms (one, or several such as "4" and
+    " 4").  Distinct forms are distinct token sequences, none a proper
+    prefix of another (the backends check this), so the events "the reply
+    begins with f" are disjoint and
+
+        log P(a) = log sum_{f in a} P(f),
+
+    a log-sum-exp, None when any form of a is unread.  With every class of
+    one form this is the identity and the meta is the read of the answers
+    alone.  With some class of several, the meta adds `answer_forms` (the
+    flat forms), `answer_class` (the answer each belongs to) and
+    `answer_form_logp`.  Then, over the answers:
 
         answer_mass = sum_a P(a),   answer_leakage = 1 - answer_mass,
         answer_law[a] = P(a) / answer_mass,
@@ -305,6 +323,35 @@ def answer_read(logp: Sequence[float | None]) -> dict[str, Any]:
     renormalised over the answers read is not the law over the answers.
     Raises Fatal when every answer was read and each has probability 0,
     where the law is undefined."""
+    sizes = [len(f) for f in forms]
+    if sum(sizes) != len(form_logp):
+        raise ValueError(f"{len(form_logp)} log probabilities for "
+                         f"{sum(sizes)} forms")
+    logp: list[float | None] = []
+    start = 0
+    for n in sizes:
+        part = form_logp[start:start + n]
+        start += n
+        logp.append(None if any(v is None for v in part)
+                    else _logsumexp([float(v) for v in part if v is not None]))
+    extra: dict[str, Any] = {}
+    if any(n > 1 for n in sizes):
+        extra = {"answer_forms": [x for f in forms for x in f],
+                 "answer_class": [k for k, n in enumerate(sizes)
+                                  for _ in range(n)],
+                 "answer_form_logp": list(form_logp)}
+    return {**_class_read(logp), **extra}
+
+
+def _logsumexp(v: Sequence[float]) -> float:
+    top = max(v)
+    if top == -math.inf:
+        return -math.inf
+    return top + math.log(math.fsum(math.exp(x - top) for x in v))
+
+
+def _class_read(logp: Sequence[float | None]) -> dict[str, Any]:
+    """`answer_read` over the answers, each log P(a) given or None."""
     read = [v for v in logp if v is not None]
     complete = len(read) == len(logp)
     top = max(read, default=-math.inf)
@@ -324,10 +371,12 @@ def answer_read(logp: Sequence[float | None]) -> dict[str, Any]:
 
 
 def answers_problem(answers: Any) -> str | None:
-    """Why `answers` is not a set of allowed answers, or None: a string
-    (which would be read as its characters, "AB" as "A" and "B"), fewer
-    than two answers, an answer that is not a non-empty string, or a
-    repeated answer.  The one check, for Request.answers and for
+    """Why `answers` is not a set of allowed answers, or None.  Each answer
+    is a non-empty string or a class of them (a list or tuple of forms
+    that count as one answer, "4" and " 4").  Refused: a string (which
+    would be read as its characters, "AB" as "A" and "B"), fewer than two
+    answers, an empty class, a form that is not a non-empty string, and a
+    form repeated anywhere.  The one check, for Request.answers and for
     `sampled_answer_law`."""
     if isinstance(answers, (str, bytes)):
         return (f"answers must be a sequence of strings, got the string "
@@ -335,11 +384,27 @@ def answers_problem(answers: Any) -> str | None:
     names = list(answers)
     if len(names) < 2:
         return f"answers has {len(names)} entries: a choice needs at least two"
-    if not all(isinstance(a, str) and a for a in names):
-        return f"every answer must be a non-empty string, got {names!r}"
-    if len(set(names)) != len(names):
+    forms: list[Any] = []
+    for a in names:
+        if isinstance(a, (list, tuple)):
+            if not a:
+                return f"an answer is an empty class of forms: {names!r}"
+            forms.extend(a)
+        else:
+            forms.append(a)
+    if not all(isinstance(f, str) and f for f in forms):
+        return (f"every answer must be a non-empty string or a list of them, "
+                f"got {names!r}")
+    if len(set(forms)) != len(forms):
         return f"answers contain repeats: {names!r}"
     return None
+
+
+def answer_forms(answers: Sequence[str | Sequence[str]]
+                 ) -> list[tuple[str, ...]]:
+    """Each answer as its class of forms: a string is a class of one.
+    Assumes `answers_problem(answers)` is None."""
+    return [(a,) if isinstance(a, str) else tuple(a) for a in answers]
 
 
 def _answers_refusal(req: Request) -> str | None:

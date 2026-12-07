@@ -154,3 +154,37 @@ def test_vllm_turns_every_truncation_off():
     body = json.loads(seen[-1].content)
     assert (body["temperature"], body["top_p"], body["top_k"], body["min_p"],
             body["repetition_penalty"]) == (1.0, 1.0, -1, 0.0, 1.0)
+
+
+def test_a_class_sums_its_forms_from_the_top_k():
+    """{"4", " 4"} from TOP: 0.2 + 0.1; {"1"}: 0.5.  Mass 0.8, law
+    [3/8, 5/8]."""
+    be, _ = backend()
+    m = be.complete(Request("u", Q, answers=[["4", " 4"], "1"])).meta
+    assert m["answer_logp"] == pytest.approx([math.log(0.3), math.log(0.5)])
+    assert m["answer_mass"] == pytest.approx(0.8)
+    assert m["answer_law"] == pytest.approx([3 / 8, 5 / 8])
+    assert m["answer_form_logp"] == pytest.approx(
+        [math.log(0.2), math.log(0.1), math.log(0.5)])
+
+
+def test_a_class_with_an_unread_form_is_unread():
+    """{"5", " 4"}: "5" is outside the top k, so the class is None and the
+    law withheld.  The mass counts the classes read in full: 0.5."""
+    be, _ = backend()
+    m = be.complete(Request("u", Q, answers=[["5", " 4"], "1"])).meta
+    assert m["answer_logp"] == [None, pytest.approx(math.log(0.5))]
+    assert m["answer_complete"] is False and m["answer_law"] is None
+    assert m["answer_mass"] == pytest.approx(0.5)
+    assert m["answer_form_logp"] == [None, pytest.approx(math.log(0.1)),
+                                     pytest.approx(math.log(0.5))]
+
+
+def test_sampled_law_over_classes():
+    """parse returns a form; the reply counts for the class holding it.
+    Replies: "4", " 4", "4", "5", "x": counts [3, 1], law [3/4, 1/4]."""
+    out = sampled_answer_law(["4", " 4", "4", "5", "x"],
+                             [["4", " 4"], ["5", " 5"]],
+                             lambda r: r if r.strip() in ("4", "5") else None)
+    assert out["counts"] == [3, 1] and out["n_parsed"] == 4
+    assert out["law"] == pytest.approx([3 / 4, 1 / 4])
