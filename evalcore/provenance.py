@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import importlib.metadata
+import json
 import os
 import platform
 import subprocess
@@ -89,9 +90,21 @@ def checkout(pkg: Path = PACKAGE) -> dict[str, Any]:
 
 @functools.cache
 def distributions() -> dict[str, str]:
-    """Every installed distribution's version (fixed for a process)."""
+    """Every installed distribution's version (fixed for a process).
+
+    "Installed" means found on the path a fresh `sys.executable` starts
+    with, in this environment (PYTHONPATH included, the working directory
+    excluded), and not on this process's `sys.path`: an import can extend
+    `sys.path` (`import ray` adds its vendored thirdparty_files, which hold
+    psutil and colorama), so this process's list would depend on what it
+    had imported before the first call."""
+    p = subprocess.run(
+        [sys.executable, "-c", "import json, sys; print(json.dumps(sys.path))"],
+        capture_output=True, text=True, timeout=60, check=True)
+    # '' is the working directory, which `-c` puts first
+    path: list[str] = [e for e in json.loads(p.stdout) if e]
     return dict(sorted((d.metadata["Name"], d.version)
-                       for d in importlib.metadata.distributions()
+                       for d in importlib.metadata.distributions(path=path)
                        if d.metadata["Name"]))
 
 

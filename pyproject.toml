@@ -78,3 +78,9 @@ ignore_missing_imports = true
 module = ["ray", "ray.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+# typed, but installed only with the hf extra (torch requires it):
+# absent where mypy runs on the core alone
+module = ["jinja2", "jinja2.*"]
+ignore_missing_imports = true

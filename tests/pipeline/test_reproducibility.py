@@ -247,3 +247,28 @@ def test_a_hooks_git_environment_does_not_change_the_provenance(
     monkeypatch.setenv("GIT_INDEX_FILE", ".git/index")
     prov = provenance(repo / "evalcore")
     assert (prov["commit"], prov["dirty"], prov["diff"]) == (head, False, "")
+
+
+def test_a_path_added_after_startup_adds_no_distribution(tmp_path,
+                                                          monkeypatch):
+    """`import ray` puts a directory holding vendored distributions on
+    sys.path.  The same here by hand: a directory with one .dist-info,
+    added to sys.path after startup.  Expected: distributions() lists what
+    a fresh interpreter finds, so not the added one, and numpy at the
+    version its own metadata gives."""
+    import importlib.metadata
+
+    from evalcore.provenance import distributions
+    info = tmp_path / "vendored_only_here-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\n"
+                                   "Name: vendored-only-here\nVersion: 1.0\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert importlib.metadata.version("vendored-only-here") == "1.0"
+    distributions.cache_clear()
+    try:
+        found = distributions()
+    finally:
+        distributions.cache_clear()
+    assert "vendored-only-here" not in found
+    assert found["numpy"] == importlib.metadata.version("numpy")

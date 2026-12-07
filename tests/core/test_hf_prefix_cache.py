@@ -357,10 +357,14 @@ def test_unsupported_combinations_are_refused(model):
 def test_a23_a_raising_forward_leaves_the_slot_empty():
     """A23. The model raises on its 2nd call, which consumed the only slot.
     Expected: the slot is empty afterwards, the next call reuses nothing
-    (n_prefix_reused 0), and its candidate log-probs equal a direct full
-    pass of the model on the same ids (no backend involved).  Tolerance 0:
-    with nothing reused the backend makes the same single forward call on
-    the same ids."""
+    (n_prefix_reused 0), and its candidate log-probs equal a direct pass of
+    the model on the same ids (no backend involved) with the arguments the
+    backend gives a forward that names them: an all-ones mask, an empty
+    cache, and logits kept at the read position only.  Tolerance 0: with
+    nothing reused the backend makes that same single forward call.  (A
+    pass keeping every position's logits computes the head as a matrix
+    product of another shape, and on GitHub's Linux runners with
+    transformers 4.57 it differs in the last float32 bit.)"""
 
     class FailsOnce(torch.nn.Module):
         def __init__(self, inner):
@@ -392,8 +396,13 @@ def test_a23_a_raising_forward_leaves_the_slot_empty():
     r = be.complete(user("2", text, candidates=cands))
     assert r.ok, r.error
     assert r.meta["n_prefix_reused"] == 0
+    ids = torch.tensor([tok(text)["input_ids"]])
+    cache = ("cache" if "cache" in inspect.signature(model.forward).parameters
+             else "past_key_values")
     with torch.no_grad():
-        ref = model(torch.tensor([tok(text)["input_ids"]])).logits[0, -1]
+        ref = model(input_ids=ids, attention_mask=torch.ones_like(ids),
+                    logits_to_keep=torch.tensor([ids.shape[1] - 1]),
+                    **{cache: transformers.DynamicCache()}).logits[0, 0]
     ref = ref.float().log_softmax(-1)
     assert_same(r.meta["cand_logp"], [float(ref[c]) for c in cands])
 

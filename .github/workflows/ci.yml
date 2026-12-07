@@ -39,6 +39,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: python -m pip install -e ".[http,hf,retrieval,ray,dev]" "transformers${{ matrix.transformers }}"
+      # sentencepiece: transformers 4 builds the Mistral v0.3 tokenizer the
+      # tests read (tests/core/test_hf_answers.py) from its slow version
+      - run: python -m pip install -e ".[http,hf,retrieval,ray,dev]" "transformers${{ matrix.transformers }}" sentencepiece
       - run: python -c "import transformers, ray; print('transformers', transformers.__version__, 'ray', ray.__version__)"
       - run: pytest -q -rs -W error::RuntimeWarning
