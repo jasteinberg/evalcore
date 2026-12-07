@@ -10,7 +10,7 @@ steps.json is compared byte for byte, analyse keys included: they are
 keyed on the run's rows in any order (records.rows_digest), so the order
 in which the run's 8 workers return does not move them.  Keyed on the
 sink's bytes they did move, under CPU load (4 of 8 rebuilds, 7 Dec 2026);
-test_steps' `test_a_reordered_run_keys_its_downstream_steps_as_before`
+test_steps' `test_a_reordered_run_keys_its_downstream_steps_once`
 checks it without the timing."""
 
 from __future__ import annotations

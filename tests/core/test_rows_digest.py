@@ -2,7 +2,7 @@
 order-free identity (records.rows_digest), which keys the steps downstream
 of a run.
 
-Expected values: the frame `to_frame` built before latest_index existed,
+Expected values: pandas' own keep-last frame,
 pd.DataFrame(rows).drop_duplicates(subset="unit_id", keep="last") (an
 independent implementation: columns, their order and dtypes included),
 hand cases, and invariances (a permutation of the rows leaves the digest,
@@ -19,8 +19,8 @@ from support.runner import write_jsonl
 from evalcore.core.records import kept_lines, latest_index, rows_digest, to_frame
 
 
-def old_frame(rows):
-    """to_frame's frame as it was built before latest_index (18ae416)."""
+def keep_last_frame(rows):
+    """pandas' frame of each unit's last row."""
     return (pd.DataFrame(rows).drop_duplicates(subset="unit_id", keep="last")
             .reset_index(drop=True))
 
@@ -32,9 +32,9 @@ def test_latest_index_by_hand():
     assert latest_index(rows) == [1, 2]
 
 
-def test_to_frame_is_the_frame_it_was(tmp_path):
+def test_to_frame_is_pandas_keep_last(tmp_path):
     """Rows with different fields: a superseded row's field stays a column
-    (all NaN), and columns, their order and dtypes are as before."""
+    (all NaN), and columns, their order and dtypes are pandas'."""
     rng = random.Random(0)
     fields = ["correct", "parse_error", "score", "text"]
     for k in range(100):
@@ -45,7 +45,7 @@ def test_to_frame_is_the_frame_it_was(tmp_path):
                 r[f] = rng.choice([True, 0.5, "x", None])
             rows.append(r)
         got = to_frame(write_jsonl(tmp_path / f"{k}.jsonl", rows))
-        ref = old_frame(rows)
+        ref = keep_last_frame(rows)
         # to_frame then derives status and adds its own columns
         pd.testing.assert_frame_equal(got[list(ref.columns)], ref)
 

@@ -571,8 +571,8 @@ def test_error_rows_finish_with_a_note_naming_the_step(tmp_path):
 class SinkNoRows:
     """A run-like step that writes its rows in a given order, as an evalcore
     run with several workers writes them in the order its calls return.
-    Same key whatever the order (one job).  No rows_hash: a step as they
-    were before rows_hash existed."""
+    Same key whatever the order (one job).  No rows_hash: a step that
+    gives none."""
     name: str
     lines: Sequence[Mapping]
     inputs: Sequence[str] = ()
@@ -607,7 +607,7 @@ def plan_keys(rows) -> dict[str, str | None]:
     return {r.step: r.key for r in rows}
 
 
-def test_a_reordered_run_keys_its_downstream_steps_as_before(tmp_path):
+def test_a_reordered_run_keys_its_downstream_steps_once(tmp_path):
     """The same rows in two orders: two output hashes (bytes), one rows
     hash, so the downstream step has one key and is stored once."""
     keys, fins = [], []
@@ -626,10 +626,10 @@ def test_a_reordered_run_keys_its_downstream_steps_as_before(tmp_path):
                                      "inputs": {"gen": fins[0]["rows_hash"]}})
 
 
-def test_an_entry_finished_without_a_rows_hash_keys_as_it_did(tmp_path):
-    """A store written before rows_hash existed: FINISHED.json has none,
-    so downstream keys read the output hash (the sha256 of the bytes) and
-    every step is found done, nothing reruns."""
+def test_an_entry_without_a_rows_hash_keys_by_its_output_hash(tmp_path):
+    """An entry whose FINISHED.json has no rows_hash: downstream keys read
+    its output hash (the sha256 of the bytes), and a step that gives a
+    rows_hash finds it done, nothing reruns."""
     store, ws = Store(tmp_path / "store"), tmp_path / "ws"
     before = run_steps(ws, store, {"c": [SinkNoRows("gen", ROWS),
                                          downstream()]}, "run")
@@ -651,8 +651,8 @@ def test_key_hash_is_the_rows_hash_where_there_is_one():
 
 
 def test_done_from_a_finished_record_with_and_without_rows_hash():
-    """A FINISHED.json written before rows_hash existed gives rows_hash
-    None, so the entry keys downstream on its output hash."""
+    """A FINISHED.json without rows_hash gives rows_hash None, so the
+    entry keys downstream on its output hash."""
     p = Path("x")
     assert Done.from_finished(p, {"output_hash": "b", "rows_hash": "r"}) \
         == Done(p, "b", "r")

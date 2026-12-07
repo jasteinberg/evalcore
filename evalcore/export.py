@@ -308,9 +308,9 @@ def check_release(export_dir: Path, code: Sequence[CodeSpec], work: Path,
 def _rows_hash(kind: str, fin: Mapping[str, Any], entry: Path
                ) -> dict[str, str]:
     """The rows hash to record for a step (steps.Done): the one its entry
-    recorded; for an evalcore run finished before runs recorded one, the
-    rows hash of its sink, computed now and marked so; else none (the step
-    is compared by its output_hash)."""
+    recorded; for an evalcore run whose entry has none, the rows hash of
+    its sink, computed here and marked so; else none (the step is compared
+    by its output_hash)."""
     if "rows_hash" in fin:
         return {"rows_hash": fin["rows_hash"]}
     if kind == "evalcore.run":
@@ -367,8 +367,8 @@ def _check_one(name: str, rec: Mapping[str, Any], exp: Path,
                                   / FINISHED).read_text())
                 # an evalcore run is compared by its rows in any order: with
                 # several workers a rerun writes the same rows in the order
-                # its calls return.  An export made before rows_hash was
-                # recorded is compared by bytes, as it was then.
+                # its calls return.  A step the export recorded without a
+                # rows_hash is compared by bytes.
                 field = "rows_hash" if "rows_hash" in s else "output_hash"
                 if field not in fin:
                     problems.append(f"{name}: {config}/{step} reran without "

@@ -230,8 +230,8 @@ def test_a_rerun_run_is_compared_by_its_rows_not_its_bytes(ran, tmp_path):
 
 
 def test_an_export_without_rows_hash_is_compared_by_bytes(ran, tmp_path):
-    """An export made before rows_hash existed records none: its rerun run
-    is compared by output_hash, as it was."""
+    """An export that records no rows_hash for a run: its rerun run is
+    compared by output_hash."""
     repo, store, exp = ran
     export([exp], tmp_path / "out", store)
     _edit_step(tmp_path / "out", "run", lambda r: r.pop("rows_hash"))

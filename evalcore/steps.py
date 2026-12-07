@@ -15,9 +15,9 @@ gives one (an evalcore run: the rows an analysis reads, in any order,
 records.rows_digest), else its output_hash.  A run with several workers
 writes its rows in the order the calls return, so two runs of one job
 differ in bytes but not in rows, and keyed on bytes they would store one
-analysis twice.  output_hash stays the hash of the bytes for every entry,
-and an entry finished before rows_hash existed has none, so what it keys
-downstream is what it keyed when it finished.
+analysis twice.  output_hash is the hash of the bytes for every entry.
+An entry whose FINISHED.json has no rows_hash keys downstream by its
+output_hash.
 
 The key states what the output IS, so two configs (or two experiments)
 whose step has the same key share one stored output, and a step reruns
@@ -87,8 +87,7 @@ class StepIncomplete(RuntimeError):
 @dataclass(frozen=True)
 class Done:
     """A finished upstream output: where it is and what it holds.
-    `rows_hash` is None for a step that gives none, and for an entry
-    finished before steps recorded it."""
+    `rows_hash` is None when the entry's FINISHED.json has none."""
     path: Path
     output_hash: str
     rows_hash: str | None = None
@@ -100,8 +99,8 @@ class Done:
 
     @classmethod
     def from_finished(cls, path: Path, fin: Mapping[str, Any]) -> Done:
-        """The output of the entry at `path`, from its FINISHED.json `fin`.
-        An entry finished before rows_hash was recorded has none."""
+        """The output of the entry at `path`, from its FINISHED.json `fin`;
+        rows_hash None when `fin` has none."""
         return cls(path, fin["output_hash"],
                    fin["rows_hash"] if "rows_hash" in fin else None)
 

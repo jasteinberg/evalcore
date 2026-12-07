@@ -98,8 +98,8 @@ class Request:
             key["cands"] = [int(i) for i in self.candidates]
         if self.answers is not None:
             if answers_problem(self.answers) is None:
-                # a class of one form is keyed as the form, so a request of
-                # plain strings keeps the key it had before classes existed
+                # a class of one form is keyed as the form: a plain string
+                # and its one-form class have one key
                 key["answers"] = [f[0] if len(f) == 1 else list(f)
                                   for f in answer_forms(self.answers)]
             else:

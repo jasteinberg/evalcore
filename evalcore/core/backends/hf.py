@@ -431,13 +431,13 @@ class HFBackend(Backend):
         """A sampled request is drawn by the per-row sampler (class
         docstring, "Sampling"), and a request ending in an assistant message
         is rendered as an open prefix (`_render`), so their keys say so.
-        Every other request keeps the key it had."""
+        Every other request has no context."""
         ctx: dict[str, Any] = {}
         if self._sampled(req):
             ctx["sampler"] = "row-gumbel"
         if self._open_prefix(req):
-            # rendered open since c92f900, closed before: the key says so,
-            # so a cache or sink filled before cannot serve it
+            # the key names the open rendering, so no row rendered
+            # otherwise is served for it
             ctx["assistant_prefix"] = "open"
         return ctx or None
 
@@ -701,8 +701,7 @@ class HFBackend(Backend):
         answer's forms (`leading_space_forms`)."""
         if self._templated():
             msgs = [dict(m) for m in req.messages]
-            # the call without a prefix is unchanged, so a request that ends
-            # with a user turn renders as it always did
+            # a request ending in a user turn gets the generation prompt
             open_turn: dict[str, Any] = (
                 {"add_generation_prompt": False,
                  "continue_final_message": True}

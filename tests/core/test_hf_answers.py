@@ -600,8 +600,8 @@ def test_classes_are_checked(answers, needle):
 
 
 def test_class_keys():
-    """Plain strings keep the key they had at 870ed88 (computed there); a
-    class of one is keyed as its form; a class moves the key."""
+    """Plain-string keys pinned (regression values, not derived); a class
+    of one is keyed as its form; a class moves the key."""
     assert Request("u", PICK, {}, answers=["4", "5"]).cache_key \
         == "dc72db82272b5224d0bcb364495a303e"
     assert Request("u", PICK, {}, answers=["4", " 4"]).cache_key \
@@ -691,7 +691,7 @@ def test_a_prefix_moves_the_request_key_and_nothing_else_does(monkeypatch):
     cache_key, the backend identity and the repeat, plus a "context" only
     when key_context is not None.  A request without a final assistant
     message keys by that formula with no context; a prefixed one does not
-    (it was rendered closed before c92f900)."""
+    (its context names the open rendering)."""
     from evalcore.core.backends.base import request_key
     from evalcore.core.spec import digest
     tok = cached_tokenizer(monkeypatch, "Qwen/Qwen2.5-0.5B-Instruct")
