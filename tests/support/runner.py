@@ -9,7 +9,7 @@ import io
 import json
 import threading
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +52,18 @@ def raw_rows(path: Path) -> list[dict]:
     """The sink as written.  `to_frame` deduplicates on unit_id, so a frame
     cannot show a duplicated row even when the sink holds one."""
     return [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+
+
+def jsonl_text(rows: Sequence[Any]) -> str:
+    """`rows` as a sink holds them: one json.dumps line each."""
+    return "".join(json.dumps(r) + "\n" for r in rows)
+
+
+def write_jsonl(path: Path, rows: Sequence[Any], tail: str = "") -> Path:
+    """Write `rows` as a sink at `path`, then `tail` (a fragment a crash
+    leaves mid-write, when given)."""
+    path.write_text(jsonl_text(rows) + tail)
+    return path
 
 
 def cache_files(root: Path) -> list[Path]:

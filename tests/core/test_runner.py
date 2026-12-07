@@ -38,6 +38,7 @@ from support.runner import (
     raw_rows,
     render,
     run,
+    write_jsonl,
 )
 
 from evalcore import (
@@ -422,7 +423,7 @@ def test_a_row_with_an_error_is_never_ok(tmp_path):
             {"unit_id": "c", "status": "error", "error": "HTTP 400"},
             {"unit_id": "d", "status": "ok", "error": None},
             {"unit_id": "e", "error": "fatal: x"}]
-    out.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    write_jsonl(out, rows)
     got = to_frame(out).set_index("unit_id")["status"].to_dict()
     assert got == {"a": "error", "b": "tool_error", "c": "error", "d": "ok",
                    "e": "error"}

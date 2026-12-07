@@ -9,7 +9,9 @@ recorded before the export."""
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from support.gitrepos import commit, evalcore_repo, ws
@@ -189,13 +191,20 @@ def test_release_check_checks_every_experiment(ran, tmp_path):
     assert {p.split(":")[0] for p in problems} == {"e", "e2"}
 
 
-def _tamper(out: Path, step: str, field: str) -> None:
-    """Replace the export's recorded `field` of every config's `step`."""
+def _edit_step(out: Path, step: str,
+               edit: Callable[[dict[str, Any]], object]) -> None:
+    """Apply `edit` to the export's record of `step` in every config of
+    experiment "e", and write the export back."""
     f = out / EXPORT_JSON
     rec = json.loads(f.read_text())
     for by_step in rec["experiments"]["e"]["steps"].values():
-        by_step[step][field] = "0" * 64
+        edit(by_step[step])
     f.write_text(json.dumps(rec))
+
+
+def _tamper(out: Path, step: str, field: str) -> None:
+    """Replace the export's recorded `field` of every config's `step`."""
+    _edit_step(out, step, lambda r: r.update({field: "0" * 64}))
 
 
 def test_a_rerun_run_is_compared_by_its_rows_not_its_bytes(ran, tmp_path):
@@ -225,11 +234,7 @@ def test_an_export_without_rows_hash_is_compared_by_bytes(ran, tmp_path):
     is compared by output_hash, as it was."""
     repo, store, exp = ran
     export([exp], tmp_path / "out", store)
-    f = tmp_path / "out" / EXPORT_JSON
-    rec = json.loads(f.read_text())
-    for by_step in rec["experiments"]["e"]["steps"].values():
-        del by_step["run"]["rows_hash"]
-    f.write_text(json.dumps(rec))
+    _edit_step(tmp_path / "out", "run", lambda r: r.pop("rows_hash"))
     code = [CodeSpec(f"evalcore={repo}@HEAD")]
     assert check_release(tmp_path / "out", code, tmp_path / "w1",
                          rerun=["run"]) == []

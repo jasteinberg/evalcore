@@ -22,7 +22,15 @@ from typing import Any
 import numpy as np
 import pytest
 from support.incremental import files
-from support.runner import Answers, Dies, echo_score, items, raw_rows, render
+from support.runner import (
+    Answers,
+    Dies,
+    echo_score,
+    items,
+    raw_rows,
+    render,
+    write_jsonl,
+)
 
 import evalcore.core.records as records_mod
 from evalcore import (
@@ -113,7 +121,7 @@ def hand_sink(path: Path, us: list[Unit], backend: Backend) -> dict[str, dict]:
             row(q["q4"], score_version="v0"),
             row(q["q5"], error="HTTP 500", status="error", text=None),
             row(q["q5"])]
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    write_jsonl(path, rows)
     return {r["item_id"]: r for r in rows}
 
 

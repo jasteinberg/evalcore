@@ -14,7 +14,15 @@ import math
 
 import pytest
 
-from evalcore import EchoBackend, FunctionProbe, HFBackend, Request
+from evalcore import (
+    EchoBackend,
+    FunctionProbe,
+    HFBackend,
+    Request,
+    leading_space_forms,
+)
+from evalcore.core.backends import Fatal
+from evalcore.core.backends.base import answers_problem
 from evalcore.core.backends.hf import _answer_rows
 
 torch = pytest.importorskip("torch")
@@ -256,7 +264,6 @@ def test_a_leading_space_is_read_where_it_is_a_token(monkeypatch):
     assert be._pieces(p_ids, a) == [" A"]
     assert be._answer_ids(user("u", "A or B?", answers=["A", "B"]))[1][0] != a
     phi = cached_tokenizer(monkeypatch, "microsoft/Phi-4-mini-instruct")
-    from evalcore.core.backends import Fatal
     with pytest.raises(Fatal, match="decodes back as 'A'"):
         HFBackend(None, phi)._answer_ids(user("u", "A or B?",
                                               answers=[" A", " B"]))
@@ -531,12 +538,17 @@ def test_the_date_check_reads_a_system_branch_and_accepts_a_pinned_date():
 PICK = [{"role": "user", "content": "Pick a number."}]
 
 
+def _table_backend() -> HFBackend:
+    """The hand table (P_AFTER_EQ, P_AFTER_1) behind logits_to_keep."""
+    tok = CharTok()
+    return HFBackend(KeepTableLM(tok, keep=True), tok, device="cpu")
+
+
 def test_a_class_sums_its_forms_on_the_hand_table():
     """Classes {4, 11} and {10}.  Off the table: P(4) = 0.2, P(11) =
     0.5 * 0.1, P(10) = 0.5 * 0.4, so P({4, 11}) = 0.25, P({10}) = 0.2,
     mass 0.45, law [5/9, 4/9]."""
-    tok = CharTok()
-    be = HFBackend(KeepTableLM(tok, keep=True), tok, device="cpu")
+    be = _table_backend()
     r = be.complete_batch([user("u", "q=", answers=[["4", "11"], "10"])])[0]
     assert r.ok, r.error
     m = r.meta
@@ -552,8 +564,7 @@ def test_a_class_sums_its_forms_on_the_hand_table():
 
 
 def test_plain_answers_have_no_form_keys():
-    tok = CharTok()
-    be = HFBackend(KeepTableLM(tok, keep=True), tok, device="cpu")
+    be = _table_backend()
     m = be.complete_batch([user("u", "q=", answers=["4", "10"])])[0].meta
     assert not {"answer_forms", "answer_class", "answer_form_logp"} & set(m)
 
@@ -572,8 +583,7 @@ def test_a_class_agrees_with_teacher_forcing_each_form():
 
 
 def test_a_form_that_is_a_prefix_of_another_is_refused_across_classes():
-    tok = CharTok()
-    be = HFBackend(KeepTableLM(tok, keep=True), tok, device="cpu")
+    be = _table_backend()
     r = be.complete_batch([user("u", "q=", answers=[["4", "1"], "10"])])[0]
     assert not r.ok and "proper prefix" in r.error
 
@@ -585,7 +595,6 @@ def test_a_form_that_is_a_prefix_of_another_is_refused_across_classes():
     ([["4", 4], "5"], "non-empty string"),
     ([["4", " 4"]], "at least two")])
 def test_classes_are_checked(answers, needle):
-    from evalcore.core.backends.base import answers_problem
     why = answers_problem(answers)
     assert why is None if needle is None else needle in why
 
@@ -605,7 +614,6 @@ def test_class_keys():
 
 
 def test_leading_space_forms():
-    from evalcore import leading_space_forms
     assert leading_space_forms(["4", "A"]) == [("4", " 4"), ("A", " A")]
     for bad in ([" 4", "5"], ["", "5"], [4, 5]):
         with pytest.raises(ValueError, match="no leading whitespace"):
@@ -621,8 +629,6 @@ def test_leading_space_forms_on_each_family(monkeypatch, name, kw, split,
     the whitespace after it (" 4" encodes as "4"): refused there."""
     if int(transformers_version().split(".")[0]) < major:
         pytest.skip(f"{name}'s tokenizer needs transformers >= {major}")
-    from evalcore import leading_space_forms
-    from evalcore.core.backends import Fatal
     tok = cached_tokenizer(monkeypatch, name)
     messages = SYSTEM_AND_USER[1:] if "gemma-2" in name else SYSTEM_AND_USER
     be = HFBackend(None, tok, device="cpu", chat_template_kwargs=kw)
@@ -662,7 +668,6 @@ def test_a_final_assistant_message_is_an_open_prefix(monkeypatch, name, kw):
     assert text.startswith(opened.rstrip())
     assert text.count("Number of red marbles:") == 1
     # numbers read after the prefix, both spacings, as distinct sequences
-    from evalcore import leading_space_forms
     p_ids, seqs = be._answer_ids(Request(
         "u", PREFIXED, answers=leading_space_forms(["4", "12"])))
     assert ["".join(be._pieces(p_ids, s)) for s in seqs] == ["4", " 4", "12",

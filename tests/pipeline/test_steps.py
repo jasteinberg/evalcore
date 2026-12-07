@@ -17,8 +17,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from support.runner import jsonl_text, write_jsonl
 
 from evalcore import digest, from_config
+from evalcore.core.records import rows_digest
 from evalcore.registry import ConfigError
 from evalcore.steps import (
     Done,
@@ -580,8 +582,7 @@ class SinkNoRows:
         return digest(sorted(json.dumps(r, sort_keys=True) for r in self.lines))
 
     def run(self, out: Path, upstream: Mapping[str, Done]) -> None:
-        (out / "rows.jsonl").write_text(
-            "".join(json.dumps(r) + "\n" for r in self.lines))
+        write_jsonl(out / "rows.jsonl", self.lines)
 
     def output_hash(self, out: Path) -> str:
         return hashlib.sha256((out / "rows.jsonl").read_bytes()).hexdigest()
@@ -590,7 +591,6 @@ class SinkNoRows:
 @dataclass
 class Sink(SinkNoRows):
     def rows_hash(self, out: Path) -> str:
-        from evalcore.core.records import rows_digest
         return rows_digest(out / "rows.jsonl")
 
 
@@ -635,7 +635,7 @@ def test_an_entry_finished_without_a_rows_hash_keys_as_it_did(tmp_path):
                                          downstream()]}, "run")
     fin = store.finished("toysink", plan_keys(before)["gen"])
     assert "rows_hash" not in fin
-    data = "".join(json.dumps(r) + "\n" for r in ROWS).encode()
+    data = jsonl_text(ROWS).encode()
     assert plan_keys(before)["fit"] == digest({
         "config": {"alpha": 0.05},
         "inputs": {"gen": hashlib.sha256(data).hexdigest()}})
