@@ -98,6 +98,13 @@ class Done:
         """What a downstream key reads (module docstring)."""
         return self.rows_hash if self.rows_hash is not None else self.output_hash
 
+    @classmethod
+    def from_finished(cls, path: Path, fin: Mapping[str, Any]) -> Done:
+        """The output of the entry at `path`, from its FINISHED.json `fin`.
+        An entry finished before rows_hash was recorded has none."""
+        return cls(path, fin["output_hash"],
+                   fin["rows_hash"] if "rows_hash" in fin else None)
+
 
 class Step(Protocol):
     """One step of a pipeline.
@@ -303,39 +310,19 @@ def run_steps(exp_dir: Path, store: Store,
                     f"too, which this invocation has already used; a rerun "
                     f"would replace it under that config's later steps.  "
                     f"Force {step.name} (every config) instead")
-            if fin is not None and not forcing:
-                status, reason = "done", fin["finished_at"]
-                if fin.get("note"):
-                    reason += f"; {fin['note']}"
-                if first is not None:
-                    reason += f"; forced once, by {first}"
-            elif forcing:
-                status, reason = "to run", ("forced" if first is None else
-                                            f"forced; runs once, by {first}")
-            elif entry.exists():
-                status, reason = "to run", "unfinished output (resumes)"
-            else:
-                status, reason = "to run", "no output"
+            status, reason = _status(fin, forcing, first, entry)
             if named and first is None:
                 forced[(step.kind, key)] = me
             if mode == "run" and status == "to run":
                 if forcing:
                     aside = store.set_aside(step.kind, key)
                     reason += f"; previous kept as {aside.name}" if aside else ""
-                entry.mkdir(parents=True, exist_ok=True)
-                note = step.run(entry, upstream)
-                rows_of = getattr(step, "rows_hash", None)  # optional (Step)
-                fin = store.finish(step.kind, key, step.output_hash(entry),
-                                   note, rows_of(entry) if rows_of is not None
-                                   else None)
+                fin, note = _run_and_finish(store, step, key, entry, upstream)
                 status = "ran"
                 if note:
                     reason += f"; {note}"
             if fin is not None and status in ("done", "ran"):
-                # an entry finished before rows_hash was recorded has none
-                done[me] = Done(entry, fin["output_hash"],
-                                fin["rows_hash"] if "rows_hash" in fin
-                                else None)
+                done[me] = Done.from_finished(entry, fin)
                 used.setdefault((step.kind, key), me)
                 if mode != "dry-run":
                     link(exp_dir / OUTPUTS / config / step.name, entry)
@@ -352,6 +339,41 @@ def run_steps(exp_dir: Path, store: Store,
         text = json.dumps(record, indent=2, sort_keys=True) + "\n"
         write_text_atomic(exp_dir / STEPS_JSON, text)
     return rows
+
+
+def _status(fin: Mapping[str, Any] | None, forcing: bool, first: str | None,
+            entry: Path) -> tuple[str, str]:
+    """A step's status before anything runs, and why: "done" when its entry
+    is finished (FINISHED.json `fin`) and not being forced, else "to run"
+    (forced, an unfinished entry that resumes, or no entry).  `first` is
+    the "config/step" that already forced this entry in this invocation."""
+    if fin is not None and not forcing:
+        reason = fin["finished_at"]
+        if fin.get("note"):
+            reason += f"; {fin['note']}"
+        if first is not None:
+            reason += f"; forced once, by {first}"
+        return "done", reason
+    if forcing:
+        return "to run", ("forced" if first is None else
+                          f"forced; runs once, by {first}")
+    if entry.exists():
+        return "to run", "unfinished output (resumes)"
+    return "to run", "no output"
+
+
+def _run_and_finish(store: Store, step: Step, key: str, entry: Path,
+                    upstream: Mapping[str, Done]
+                    ) -> tuple[dict[str, Any], str | None]:
+    """Run `step` into `entry` and write its FINISHED.json: the record
+    written, and the step's note.  rows_hash is recorded only for a step
+    that defines it (Step)."""
+    entry.mkdir(parents=True, exist_ok=True)
+    note = step.run(entry, upstream)
+    rows_of = getattr(step, "rows_hash", None)  # optional (Step)
+    fin = store.finish(step.kind, key, step.output_hash(entry), note,
+                       rows_of(entry) if rows_of is not None else None)
+    return fin, note
 
 
 def format_plan(rows: Sequence[PlanRow]) -> str:

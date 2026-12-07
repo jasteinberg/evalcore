@@ -648,3 +648,13 @@ def test_an_entry_finished_without_a_rows_hash_keys_as_it_did(tmp_path):
 def test_key_hash_is_the_rows_hash_where_there_is_one():
     assert Done(Path("x"), "bytes", "rows").key_hash == "rows"
     assert Done(Path("x"), "bytes").key_hash == "bytes"
+
+
+def test_done_from_a_finished_record_with_and_without_rows_hash():
+    """A FINISHED.json written before rows_hash existed gives rows_hash
+    None, so the entry keys downstream on its output hash."""
+    p = Path("x")
+    assert Done.from_finished(p, {"output_hash": "b", "rows_hash": "r"}) \
+        == Done(p, "b", "r")
+    old = Done.from_finished(p, {"output_hash": "b"})
+    assert old == Done(p, "b", None) and old.key_hash == "b"
