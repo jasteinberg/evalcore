@@ -59,10 +59,12 @@ class Request:
     and `candidates` asks for the next-token distribution restricted to a
     set of token ids.  These need a backend that reads logits
     (`supports_target`, i.e. `HFBackend`).  `answers` asks for the
-    probability of each of a set of allowed replies, each the text of the
-    reply's first tokens and of any length in tokens (a leading space is
-    part of the answer if wanted): a forced-choice read, which needs
-    `supports_answers` (HFBackend._answer_batch derives the read).
+    probability of each of a set of allowed replies: a forced-choice read,
+    which needs `supports_answers` (HFBackend._answer_batch derives the
+    read).  Each answer is a string, the text of the reply's first tokens
+    and of any length in tokens (a leading space is part of it if wanted),
+    or a class of such forms read as one answer ("4" and " 4":
+    `leading_space_forms`, `answer_read`).
 
     `repeat` and `item_id` are the unit's repeat index and item, set by the
     runner, for a backend whose output depends on them (a sampled
@@ -307,9 +309,11 @@ def answer_read(form_logp: Sequence[float | None],
     could not read, never imputed.
 
     An answer a is a class of forms (one, or several such as "4" and
-    " 4").  Distinct forms are distinct token sequences, none a proper
-    prefix of another (the backends check this), so the events "the reply
-    begins with f" are disjoint and
+    " 4").  The events "the reply begins with f" are disjoint for distinct
+    forms: on HFBackend each form is a token sequence and none is a proper
+    prefix of another (`_answer_ids` refuses that), and on HTTPBackend
+    each form is read only as one listed first token, matched exactly, so
+    distinct forms are distinct tokens.  So
 
         log P(a) = log sum_{f in a} P(f),
 

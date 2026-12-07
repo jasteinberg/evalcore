@@ -564,10 +564,12 @@ class HTTPBackend(Backend):
         probabilities of the first reply token.
 
         One call with max_tokens = 1, logprobs on and top_logprobs = k.
-        Answer a is read when exactly one of the k listed tokens has text
-        a: then log P(a) is that token's log probability, the probability
-        that the reply begins with that token.  Otherwise it is None, never
-        imputed.  An answer longer than one token is never read this way,
+        A form f (an answer given as a string is its one form) is read when
+        exactly one of the k listed tokens has text f: then log P(f) is that
+        token's log probability, the probability that the reply begins with
+        that token.  Otherwise it is None, never imputed, and so is the
+        answer whose class holds f (`answer_read`).  Below, "answer" means
+        a form.  An answer longer than one token is never read this way,
         whatever its first token, nor is a one-token answer outside the top
         k.  Two answers are two distinct first tokens, so their events are
         disjoint even when one text is a prefix of the other ("1", "10"):

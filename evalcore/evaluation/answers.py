@@ -1,5 +1,7 @@
-"""The forced-choice law from sampled replies: the read that every model
-allows, including those whose API returns no log probabilities."""
+"""Answers for a forced choice: `leading_space_forms` (each answer as the
+class of its bare and space-led forms, for Request.answers) and
+`sampled_answer_law` (the law from sampled replies: the read that every
+model allows, including those whose API returns no log probabilities)."""
 
 from __future__ import annotations
 

@@ -1017,15 +1017,18 @@ class HFBackend(Backend):
     def _answer_batch(self, reqs: Sequence[Request]) -> list[Response]:
         r"""The probability of each of a request's `answers`.
 
-        Answer a is the token sequence t_1..t_m (`_answer_ids`).  An answer
-        given as a class of forms ("4", " 4") reads each form so and sums
-        their probabilities (`answer_read`), and `answer_ids`,
-        `answer_tokens` list the forms.  With p the softmax over the FULL
+        A form f is the token sequence t_1..t_m (`_answer_ids`); an answer
+        given as a string is its one form.  With p the softmax over the FULL
         vocabulary,
 
-            answer_logp[a] = log P(a) = sum_j log p(t_j | prompt, t_<j),
+            log P(f)       = sum_j log p(t_j | prompt, t_<j),
+            answer_logp[a] = log P(a) = log sum_{f in a} P(f),
             answer_mass    = sum_a P(a),     answer_leakage = 1 - answer_mass,
-            answer_law[a]  = P(a) / answer_mass.
+            answer_law[a]  = P(a) / answer_mass
+
+        (`answer_read`).  `answer_ids` and `answer_tokens` list the forms,
+        and with some class of several forms `answer_form_logp` holds each
+        log P(f).  Below, "answer" is a form where the text reads so.
 
         P(a) is the probability that the reply, written token by token,
         BEGINS with a's tokens.  Two things are outside it.  Stopping: "4"

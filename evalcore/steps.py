@@ -602,7 +602,7 @@ class PythonExperiments:
 
 
 def _sinks(out: Path) -> list[Path]:
-    """The sinks of a StepsExperiments entry, without their event logs and
+    """The sinks of a PythonExperiments entry, without their event logs and
     manifests."""
     return [f for f in sorted(out.glob("*.jsonl"))
             if not f.name.endswith((".events.jsonl", ".manifest.jsonl"))]
