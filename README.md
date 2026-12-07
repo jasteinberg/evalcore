@@ -1112,15 +1112,16 @@ ci95                     analyse      -                waits   after ['run']
 
 The two run steps have one key, because the configs are one job: the
 interval level enters only the analysis. The analyse keys are unknown
-until the run's rows exist, since they include the rows' sha256.
+until the run's rows exist, since they include a hash of the rows,
+taken in any order.
 
 ```
 $ python -m evalcore ws run experiments/echo-demo
 configs: unchanged ['ci80', 'ci95']
 ci80                     run          df700e46b1b83d0a ran     no output
-ci80                     analyse      60c21154a84eefa2 ran     no output
+ci80                     analyse      d5a98157296ba8e8 ran     no output
 ci95                     run          df700e46b1b83d0a done    2026-11-22T01:30:44+00:00
-ci95                     analyse      c45578e58c9d836e ran     no output
+ci95                     analyse      f0df2f16e63654ee ran     no output
 ```
 
 `ci95`'s run is done by the time the runner reaches it: `ci80` made it.
@@ -1153,11 +1154,11 @@ $ python -m evalcore ws run experiments/echo-demo
 configs: new ['ci50']
 configs: unchanged ['ci80', 'ci95']
 ci50                     run          df700e46b1b83d0a done    2026-11-22T01:30:44+00:00
-ci50                     analyse      ce01da1d17f599d5 ran     no output
+ci50                     analyse      379968100563f5c4 ran     no output
 ci80                     run          df700e46b1b83d0a done    2026-11-22T01:30:44+00:00
-ci80                     analyse      60c21154a84eefa2 done    2026-11-22T01:30:45+00:00
+ci80                     analyse      d5a98157296ba8e8 done    2026-11-22T01:30:45+00:00
 ci95                     run          df700e46b1b83d0a done    2026-11-22T01:30:44+00:00
-ci95                     analyse      c45578e58c9d836e done    2026-11-22T01:30:45+00:00
+ci95                     analyse      f0df2f16e63654ee done    2026-11-22T01:30:45+00:00
 ```
 
 Committing `experiments/echo-demo/` records the experiment: its build, its
