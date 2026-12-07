@@ -19,7 +19,17 @@ from evalcore.core.backends.hf import _answer_rows
 
 torch = pytest.importorskip("torch")
 
-from support.toy_hf import CharTok, KeepLM, ToyLM, tiny_qwen, user  # noqa: E402
+from support.toy_hf import (  # noqa: E402
+    CASES,
+    TOL,
+    CharTok,
+    KeepLM,
+    ToyLM,
+    cached_tokenizer,
+    tiny_qwen,
+    unpadded_logp,
+    user,
+)
 
 # --- 1. a hand case --------------------------------------------------------
 
@@ -105,20 +115,6 @@ def test_rows_are_the_maximal_nodes_of_the_prefix_tree():
 
 # --- 2. agreement with unpadded prefixes and with teacher forcing ----------
 
-CASES = [("12 + 34 =", [" 46", " 47", " 5", " 3"]),
-         ("x =", [" y", " zy", " zz"]),
-         ("1 + 1 + 1 + 1 + 1 =", ["5", "12", "13", "4"])]
-
-
-@torch.no_grad()
-def unpadded_logp(model, tok, prompt, answer):
-    """log P(answer) from one unpadded forward per answer token."""
-    p_ids, ids = tok(prompt)["input_ids"], tok(prompt + answer)["input_ids"]
-    return sum(float(model(torch.tensor([ids[:t]])).logits[0, -1].double()
-                     .log_softmax(-1)[ids[t]])
-               for t in range(len(p_ids), len(ids)))
-
-
 @pytest.mark.parametrize("cls", [ToyLM, KeepLM], ids=["full", "keep"])
 def test_a_batch_agrees_with_unpadded_prefixes(cls):
     tok = CharTok()
@@ -129,12 +125,11 @@ def test_a_batch_agrees_with_unpadded_prefixes(cls):
     for (p, ans), r in zip(CASES, out, strict=True):
         assert r.ok, r.error
         ref = [unpadded_logp(model, tok, p, a) for a in ans]
-        # fp32 log-softmax against a float64 one: 1e-5
-        assert r.meta["answer_logp"] == pytest.approx(ref, abs=1e-5)
+        assert r.meta["answer_logp"] == pytest.approx(ref, abs=TOL)
         mass = sum(math.exp(v) for v in ref)
-        assert r.meta["answer_mass"] == pytest.approx(mass, abs=1e-5)
+        assert r.meta["answer_mass"] == pytest.approx(mass, abs=TOL)
         assert r.meta["answer_law"] == pytest.approx(
-            [math.exp(v) / mass for v in ref], abs=1e-5)
+            [math.exp(v) / mass for v in ref], abs=TOL)
 
 
 def test_agrees_with_teacher_forcing_on_a_tiny_qwen():
@@ -149,22 +144,13 @@ def test_agrees_with_teacher_forcing_on_a_tiny_qwen():
         forced = be.complete_batch([user(a, p, target=a) for a in ans])
         assert r.meta["answer_ids"] == [f.meta["target_ids"] for f in forced]
         assert r.meta["answer_logp"] == pytest.approx(
-            [f.meta["sum_logp"] for f in forced], abs=1e-5)
+            [f.meta["sum_logp"] for f in forced], abs=TOL)
 
 
 # --- 3. real tokenizers and chat templates, if cached -----------------------
 # Only tokenizer and config files are needed.  Gemma's repositories are
 # gated: these cases skip until the licence is accepted and the tokenizer
 # cached.
-
-def _cached_tokenizer(monkeypatch, name):
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    transformers = pytest.importorskip("transformers")
-    try:
-        return transformers.AutoTokenizer.from_pretrained(name)
-    except OSError:
-        pytest.skip(f"{name} tokenizer not cached")
-
 
 NUMBERS = [str(n) for n in range(4, 17)]
 
@@ -203,7 +189,7 @@ FAMILIES = [
 def test_numbers_on_each_family(monkeypatch, name, kw, split, major):
     if int(transformers_version().split(".")[0]) < major:
         pytest.skip(f"{name}'s tokenizer needs transformers >= {major}")
-    tok = _cached_tokenizer(monkeypatch, name)
+    tok = cached_tokenizer(monkeypatch, name)
     # Gemma 2's template has no system role (the next test)
     messages = SYSTEM_AND_USER[1:] if "gemma-2" in name else SYSTEM_AND_USER
     be = HFBackend(None, tok, device="cpu", chat_template_kwargs=kw)
@@ -226,7 +212,7 @@ def test_numbers_on_each_family(monkeypatch, name, kw, split, major):
 
 
 def test_gemma2_refuses_a_system_message(monkeypatch):
-    tok = _cached_tokenizer(monkeypatch, "google/gemma-2-2b-it")
+    tok = cached_tokenizer(monkeypatch, "google/gemma-2-2b-it")
     be = HFBackend(None, tok, device="cpu")
     why = be.refusal(Request("u", SYSTEM_AND_USER, answers=["4", "5"]))
     assert "System role not supported" in why
@@ -235,7 +221,7 @@ def test_gemma2_refuses_a_system_message(monkeypatch):
 
 
 def test_llama32_writes_todays_date_unless_pinned(monkeypatch):
-    tok = _cached_tokenizer(monkeypatch, "meta-llama/Llama-3.2-3B-Instruct")
+    tok = cached_tokenizer(monkeypatch, "meta-llama/Llama-3.2-3B-Instruct")
     with pytest.raises(ValueError, match="today's date"):
         HFBackend(None, tok, device="cpu")
     be = HFBackend(None, tok, device="cpu",
@@ -244,12 +230,12 @@ def test_llama32_writes_todays_date_unless_pinned(monkeypatch):
     assert be.identity()["chat_template_kwargs"] == {"date_string":
                                                      "26 Jul 2024"}
     # Llama 3.1's template has a fixed default date and no clock
-    tok31 = _cached_tokenizer(monkeypatch, "meta-llama/Llama-3.1-8B-Instruct")
+    tok31 = cached_tokenizer(monkeypatch, "meta-llama/Llama-3.1-8B-Instruct")
     assert "chat_template_kwargs" not in HFBackend(None, tok31).identity()
 
 
 def test_qwen3_thinking_is_set_through_checked_kwargs(monkeypatch):
-    tok = _cached_tokenizer(monkeypatch, "Qwen/Qwen3-4B")
+    tok = cached_tokenizer(monkeypatch, "Qwen/Qwen3-4B")
     off = HFBackend(None, tok, chat_template_kwargs={"enable_thinking": False})
     assert off._render(user("u", "hi")).endswith(
         "<|im_start|>assistant\n<think>\n\n</think>\n\n")
@@ -263,13 +249,13 @@ def test_a_leading_space_is_read_where_it_is_a_token(monkeypatch):
     """Mistral's SentencePiece has "▁A" after [/INST]: " A" is one token,
     distinct from "A".  Phi-4-mini's <|assistant|> strips the whitespace
     after it, so " A" encodes as "A" and cannot be read."""
-    tok = _cached_tokenizer(monkeypatch, "mistralai/Mistral-7B-Instruct-v0.3")
+    tok = cached_tokenizer(monkeypatch, "mistralai/Mistral-7B-Instruct-v0.3")
     be = HFBackend(None, tok, device="cpu")
     p_ids, (a, _) = be._answer_ids(user("u", "A or B?", answers=[" A", " B"]))
     assert tok.convert_ids_to_tokens(a) == ["▁A"]
     assert be._pieces(p_ids, a) == [" A"]
     assert be._answer_ids(user("u", "A or B?", answers=["A", "B"]))[1][0] != a
-    phi = _cached_tokenizer(monkeypatch, "microsoft/Phi-4-mini-instruct")
+    phi = cached_tokenizer(monkeypatch, "microsoft/Phi-4-mini-instruct")
     from evalcore.core.backends import Fatal
     with pytest.raises(Fatal, match="decodes back as 'A'"):
         HFBackend(None, phi)._answer_ids(user("u", "A or B?",
@@ -457,3 +443,84 @@ def test_a_mixed_batch_is_split_by_kind():
     # the answers read and the candidates read agree on single tokens
     assert out[0].meta["answer_logp"] == pytest.approx(
         out[1].meta["cand_logp"], abs=1e-6)
+
+
+# --- review findings (7 Dec) -------------------------------------------------
+
+def test_a_string_is_not_a_list_of_answers():
+    """answers="AB" would otherwise be read as the answers "A" and "B"."""
+    be, _ = _backend()
+    r = be.complete_batch([user("u", "1 =", answers="AB")])[0]
+    assert not r.ok and "string 'AB'" in r.error
+    with pytest.raises(ValueError, match="string 'AB'"):
+        from evalcore import sampled_answer_law
+        sampled_answer_law(["A"], "AB", lambda x: x)
+
+
+@pytest.mark.parametrize("name, kw", [
+    ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"}),
+    ("mistralai/Mistral-7B-Instruct-v0.3", {})])
+def test_an_answer_written_in_byte_tokens_is_read(monkeypatch, name, kw):
+    """An emoji is several byte tokens here.  The bytes before the last
+    decode to U+FFFD, so they add "" and the last adds the emoji."""
+    tok = cached_tokenizer(monkeypatch, name)
+    be = HFBackend(None, tok, chat_template_kwargs=kw)
+    p_ids, seqs = be._answer_ids(user("u", "Up or down?",
+                                      answers=["👍", "👎"]))
+    assert max(len(s) for s in seqs) > 1         # some answer is byte-split
+    for a, s in zip(["👍", "👎"], seqs, strict=True):
+        # one character: every byte but the last adds ""
+        assert be._pieces(p_ids, s) == [""] * (len(s) - 1) + [a]
+
+
+def test_answer_top_reads_tokens_in_context(monkeypatch):
+    """Mistral's "▁A" decodes alone as "A"; after the prompt it is " A"."""
+    tok = cached_tokenizer(monkeypatch, "mistralai/Mistral-7B-Instruct-v0.3")
+    be = HFBackend(None, tok, answer_top_k=1)
+    p_ids, ((a,), _) = be._answer_ids(user("u", "A or B?",
+                                           answers=[" A", " B"]))
+    first = torch.full((len(tok),), -30.0)
+    first[a] = 0.0
+    assert be._answer_top(p_ids, first)["tokens"] == [" A"]
+
+
+def test_each_forward_keeps_only_its_rows_positions():
+    """B prompts of distinct lengths: one forward per row length, each
+    keeping at most D + 1 positions (D = 2, the deepest answer: "10"),
+    never the union over the batch."""
+    tok = CharTok()
+    kept = []
+
+    class Counting(KeepLM):
+        def forward(self, input_ids, attention_mask=None,
+                    output_attentions=False, logits_to_keep=None):
+            kept.append((input_ids.shape[0], len(logits_to_keep)))
+            return super().forward(input_ids, logits_to_keep=logits_to_keep)
+
+    be = HFBackend(Counting(len(tok.vocab)), tok, device="cpu")
+    prompts = ["q=", "qq=", "qqq=", "qqqq=", "qqqqq="]
+    out = be.complete_batch([user(str(k), p, answers=["4", "10", "11"])
+                             for k, p in enumerate(prompts)])
+    assert all(r.ok for r in out)
+    # one row per prompt (prompt + "1"), five lengths: five forwards of one
+    # row, each keeping the two positions its answers read
+    assert kept == [(1, 2)] * 5
+
+
+def test_the_date_check_reads_a_system_branch_and_accepts_a_pinned_date():
+    import datetime
+    today = datetime.datetime.now().strftime("%d %m %Y")
+    src = '{{ date_string | default(strftime_now("%d %m %Y")) }}'
+
+    class SystemDate(TemplateTok):
+        def apply_chat_template(self, msgs, tokenize=False,
+                                add_generation_prompt=True, **kw):
+            sys = any(m["role"] == "system" for m in msgs)
+            date = kw.get("date_string", today) if sys else ""
+            return "^" + date + "".join(m["content"] for m in msgs)
+
+    with pytest.raises(ValueError, match="today's date"):
+        HFBackend(None, SystemDate(source=src))
+    # pinned to today is pinned
+    HFBackend(None, TemplateTok(source=src, today=today),
+              chat_template_kwargs={"date_string": today})

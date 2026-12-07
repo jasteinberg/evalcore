@@ -24,6 +24,7 @@ from .base import (
     Transient,
     answer_read,
     merge_params,
+    positive_int,
     refuse_unread,
     require,
 )
@@ -446,7 +447,7 @@ class HTTPBackend(Backend):
 
     `answer_top_k = k` turns on a partial read of `Request.answers` for the
     flavours whose replies carry top log probabilities (openai, vllm):
-    `_answer_read` documents it.  It is off by default, and refused for the
+    `_answers_call` documents it.  It is off by default, and refused for the
     other flavours."""
 
     name = "http"
@@ -483,9 +484,7 @@ class HTTPBackend(Backend):
                 raise ValueError(f"answer_top_k needs top log probabilities, "
                                  f"which only {sorted(TOP_LOGPROB_FLAVOURS)} "
                                  f"return; the {flavour} adapter reads none")
-            if not isinstance(answer_top_k, int) or answer_top_k < 1:
-                raise ValueError(f"answer_top_k must be an int >= 1, got "
-                                 f"{answer_top_k!r}")
+            positive_int("answer_top_k", answer_top_k)
         self.answer_top_k = answer_top_k
         self.supports_answers = answer_top_k is not None
         if base_url is None and flavour not in self.BASES:
@@ -519,12 +518,6 @@ class HTTPBackend(Backend):
         return {**self._base_identity(), "flavour": self.flavour,
                 "base_url": self.base_url, **self._answer_identity()}
 
-    def _answer_identity(self) -> dict[str, Any]:
-        """answer_top_k when set (it decides which answers are read), so
-        it adds no key when unset."""
-        return ({"answer_top_k": self.answer_top_k}
-                if self.answer_top_k is not None else {})
-
     def refusal(self, req: Request) -> str | None:
         base = super().refusal(req)
         if base is not None or req.answers is None:
@@ -535,13 +528,6 @@ class HTTPBackend(Backend):
                     f"{extra} (only 'model' is read)")
         if req.tools:
             return "an answers read sends no tools"
-        answers = list(req.answers)
-        for a in answers:
-            for b in answers:
-                if a != b and b.startswith(a):
-                    return (f"answer {a!r} is a prefix of answer {b!r}: over "
-                            f"an API the tokens are unknown, so the two reads "
-                            f"could overlap")
         return None
 
     def _post(self, path: str, body: JSONDict) -> tuple[Any, float]:
@@ -561,7 +547,7 @@ class HTTPBackend(Backend):
 
     def complete(self, req: Request) -> Response:
         if req.answers is not None:
-            return self._answer_read(req)
+            return self._answers_call(req)
         params = merge_params(self.default_params, req.params)
         model = require(params, "model", self.flavour)
         params.pop("model")
@@ -572,7 +558,7 @@ class HTTPBackend(Backend):
                         meta={**meta, "latency_s": dt, "backend": self.flavour,
                               "model": model})
 
-    def _answer_read(self, req: Request) -> Response:
+    def _answers_call(self, req: Request) -> Response:
         r"""A partial forced-choice read from the provider's top-k log
         probabilities of the first reply token.
 
@@ -582,24 +568,35 @@ class HTTPBackend(Backend):
         that the reply begins with that token.  Otherwise it is None, never
         imputed.  An answer longer than one token is never read this way,
         whatever its first token, nor is a one-token answer outside the top
-        k.  A provider whose tokenizer splits a differently from how a model
-        would write it puts that mass outside the read, as HFBackend's
-        read does.  `answer_read` gives mass, leakage and law; with any
-        answer unread the mass is a lower bound and the law None.
-        `answer_top` lists the k tokens and their log p: the k-th is an
-        upper bound on the first-token log p of every token not listed.
+        k.  Two answers are two distinct first tokens, so their events are
+        disjoint even when one text is a prefix of the other ("1", "10"):
+        "1" counts every reply that begins with the token "1", whatever
+        follows, as HFBackend's read does.  A provider whose tokenizer
+        splits a differently from how a model would write it puts that mass
+        outside the read, as HFBackend's read does.  `answer_read` gives
+        mass, leakage and law; with any answer unread the mass is a lower
+        bound and the law None.  `answer_top` lists the k tokens and their
+        log p: the k-th is an upper bound on the first-token log p of every
+        token not listed.
 
-        The call samples at temperature 1 with no top_p, where the
-        log probabilities a provider reports before and after its sampling
-        transforms coincide (vLLM can report either; OpenAI does not say
-        which): both are log softmax(z).  The sampled token itself is not
-        used.  Only `model` is read from the request params, and the
-        backend's defaults (a generation budget) do not apply."""
+        The call samples at temperature 1 with every truncation off (top_p
+        1; on vLLM also top_k -1, min_p 0 and repetition_penalty 1, which a
+        vLLM server would otherwise fill from the model's generation_config:
+        Qwen ships top_k 20, top_p 0.8).  There the log probabilities a
+        provider reports before and after its sampling transforms coincide
+        (vLLM can report either; OpenAI does not say which): both are
+        log softmax(z).  vLLM reads top_k -1 as off in every release (0 in
+        the newer ones too).  The sampled token itself is not used.  Only
+        `model` is read from the request params, and the backend's defaults
+        (a generation budget) do not apply."""
         assert self.answer_top_k is not None, "refusal() checks this"
         model = require(merge_params(self.default_params, req.params),
                         "model", self.flavour)
-        sent = {"max_tokens": 1, "temperature": 1.0, "logprobs": True,
-                "top_logprobs": self.answer_top_k}
+        sent: dict[str, Any] = {
+            "max_tokens": 1, "temperature": 1.0, "top_p": 1.0,
+            "logprobs": True, "top_logprobs": self.answer_top_k}
+        if self.flavour == "vllm":
+            sent |= {"top_k": -1, "min_p": 0.0, "repetition_penalty": 1.0}
         path, body = self.adapt(model, req.messages, sent, None)
         js, dt = self._post(path, body)
         _, meta = self.parse(js)

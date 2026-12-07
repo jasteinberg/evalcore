@@ -5,10 +5,11 @@ call, so nothing touches the network.  Import after
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 import httpx
 
-from evalcore import HTTPBackend
+from evalcore import HTTPBackend, VLLMBackend
 
 # A minimal successful reply in each provider's own shape, text "hi".
 OK_REPLY = {
@@ -46,4 +47,46 @@ def mock_http(flavour: str,
     # a client reopened after close() must reach the same scripted server
     be._client_args = {**be._client_args,
                        "transport": httpx.MockTransport(record)}
+    return be, seen
+
+
+# --- a scripted vLLM server -------------------------------------------------
+# Its answers follow vLLM's OpenAI-compatible API: `GET /v1/models` lists
+# each served model with the weights it loaded (`root`), the base of an
+# adapter (`parent`) and `max_model_len`; `POST /v1/chat/completions`
+# takes OpenAI's body plus vLLM's own sampling params.
+
+REPLY = {"choices": [{"finish_reason": "stop",
+                      "message": {"role": "assistant", "content": "hi"}}],
+         "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+
+
+def served(root: str = "/models/qwen-7b", name: str = "qwen") -> dict:
+    return {"object": "list", "data": [
+        {"id": name, "object": "model", "root": root, "parent": None,
+         "max_model_len": 4096}]}
+
+
+def vllm_server(url: str = "http://10.0.0.7:8000", models: dict | None = None,
+                revision: str | None = "abc123", api_key: str | None = None,
+                reply: dict | None = None, answer_top_k: int | None = None,
+                ) -> tuple[VLLMBackend, list[Any]]:
+    """A VLLMBackend whose client reaches a scripted server, and the list
+    of requests it received."""
+    seen: list[Any] = []
+    models = served() if models is None else models
+
+    def handle(req: Any) -> Any:
+        seen.append(req)
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, json=models)
+        return httpx.Response(200, json=REPLY if reply is None else reply)
+
+    be = VLLMBackend(url, revision=revision, api_key=api_key,
+                     default_params={"model": "qwen", "max_tokens": 8},
+                     answer_top_k=answer_top_k)
+    be._client_args = {**be._client_args,
+                       "transport": httpx.MockTransport(handle)}
+    be.client.close()
+    be.client = httpx.Client(**be._client_args)
     return be, seen

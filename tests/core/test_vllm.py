@@ -18,41 +18,9 @@ from evalcore.core.backends import request_key
 
 httpx = pytest.importorskip("httpx")
 
+from support.http import served, vllm_server  # noqa: E402
+
 Q = [{"role": "user", "content": "q"}]
-REPLY = {"choices": [{"finish_reason": "stop",
-                      "message": {"role": "assistant", "content": "hi"}}],
-         "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
-
-
-def served(root: str = "/models/qwen-7b", name: str = "qwen") -> dict:
-    return {"object": "list", "data": [
-        {"id": name, "object": "model", "root": root, "parent": None,
-         "max_model_len": 4096}]}
-
-
-def server(url: str = "http://10.0.0.7:8000", models: dict | None = None,
-           revision: str | None = "abc123", api_key: str | None = None,
-           reply: dict | None = None, answer_top_k: int | None = None,
-           ) -> tuple[VLLMBackend, list[Any]]:
-    """A VLLMBackend whose client reaches a scripted server, and the list
-    of requests it received."""
-    seen: list[Any] = []
-    models = served() if models is None else models
-
-    def handle(req: Any) -> Any:
-        seen.append(req)
-        if req.url.path == "/v1/models":
-            return httpx.Response(200, json=models)
-        return httpx.Response(200, json=REPLY if reply is None else reply)
-
-    be = VLLMBackend(url, revision=revision, api_key=api_key,
-                     default_params={"model": "qwen", "max_tokens": 8},
-                     answer_top_k=answer_top_k)
-    be._client_args = {**be._client_args,
-                       "transport": httpx.MockTransport(handle)}
-    be.client.close()
-    be.client = httpx.Client(**be._client_args)
-    return be, seen
 
 
 def key(be: VLLMBackend) -> str:
@@ -63,16 +31,16 @@ def test_the_key_follows_the_weights_not_the_address():
     """A relaunched server has a new address and the same weights: same
     key, so the cache survives.  Other weights or another declared
     revision: another key."""
-    a, _ = server("http://10.0.0.7:8000")
-    b, _ = server("http://node-12.cluster:9000")
-    c, _ = server(models=served(root="/models/qwen-7b-ft"))
-    d, _ = server(revision="def456")
+    a, _ = vllm_server("http://10.0.0.7:8000")
+    b, _ = vllm_server("http://node-12.cluster:9000")
+    c, _ = vllm_server(models=served(root="/models/qwen-7b-ft"))
+    d, _ = vllm_server(revision="def456")
     assert key(a) == key(b)
     assert len({key(a), key(c), key(d)}) == 3
 
 
 def test_the_server_is_asked_once_for_its_models():
-    be, seen = server()
+    be, seen = vllm_server()
     be.identity()
     be.identity()
     be.complete(Request("u", Q, {}))
@@ -81,7 +49,7 @@ def test_the_server_is_asked_once_for_its_models():
 
 
 def test_a_model_the_server_does_not_serve_is_refused_before_a_call():
-    be, seen = server()
+    be, seen = vllm_server()
     why = be.refusal(Request("u", Q, {"model": "llama"}))
     assert why is not None and "llama" in why and "qwen" in why
     assert be.refusal(Request("u", Q, {})) is None
@@ -89,7 +57,7 @@ def test_a_model_the_server_does_not_serve_is_refused_before_a_call():
 
 
 def test_vllm_sampling_params_are_sent_and_the_budget_is_max_tokens():
-    be, seen = server()
+    be, seen = vllm_server()
     r = be.complete(Request("u", Q, {"top_k": 20, "min_p": 0.05,
                                      "repetition_penalty": 1.1, "seed": 3}))
     body = json.loads(seen[-1].content)
@@ -100,7 +68,7 @@ def test_vllm_sampling_params_are_sent_and_the_budget_is_max_tokens():
 
 
 def test_an_unread_param_is_refused():
-    be, _ = server()
+    be, _ = vllm_server()
     with pytest.raises(Fatal, match="frequency_typo"):
         be.complete(Request("u", Q, {"frequency_typo": 1}))
 
@@ -113,7 +81,7 @@ def test_a_key_is_sent_only_when_there_is_one(monkeypatch, api_key, env, want):
     """A server started without --api-key reads none, so none is needed."""
     if env is not None:
         monkeypatch.setenv("VLLM_API_KEY", env)
-    be, seen = server(api_key=api_key)
+    be, seen = vllm_server(api_key=api_key)
     be.complete(Request("u", Q, {}))
     assert seen[-1].headers.get("authorization") == want
 
@@ -130,7 +98,7 @@ def test_an_unreachable_server_is_refused_at_identity():
 
 
 def test_a_server_with_no_model_is_refused():
-    be, _ = server(models={"object": "list", "data": []})
+    be, _ = vllm_server(models={"object": "list", "data": []})
     with pytest.raises(Fatal, match="serves no model"):
         be.identity()
 

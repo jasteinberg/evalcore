@@ -22,7 +22,14 @@ from evalcore import HFBackend
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from support.toy_hf import CharTok, user  # noqa: E402
+from support.toy_hf import (  # noqa: E402
+    CASES,
+    TOL,
+    CharTok,
+    next_logp,
+    unpadded_logp,
+    user,
+)
 
 # (family, config class, windowed).  Gemma 3 and 4 are their text-only
 # models; Gemma 4 exists from transformers 5.
@@ -32,12 +39,8 @@ ARCHS = [("Qwen2", "Qwen2Config", False), ("Qwen3", "Qwen3Config", False),
          ("Gemma4", "Gemma4TextConfig", True), ("Olmo2", "Olmo2Config", False),
          ("Olmo3", "Olmo3Config", True), ("Phi3", "Phi3Config", False)]
 WINDOW = 4
-# fp32 forward against an fp64 log-softmax of the same logits, different
-# padding and sequence splits: rounding level for a 2-layer, width-32 model
-TOL = 1e-5
-
-PROMPTS = ["12 + 34 =", "x =", "1 + 1 + 1 + 1 + 1 ="]
-ANSWERS = [[" 46", " 47", " 5"], [" y", " zy", " zz"], ["5", "12", "13"]]
+PROMPTS = [p for p, _ in CASES]
+ANSWERS = [a for _, a in CASES]
 
 
 def tiny(family: str, cfg_name: str, windowed: bool, vocab: int):
@@ -61,18 +64,6 @@ def model_and_tok(request):
     return tiny(*request.param, vocab=len(tok.vocab)), tok
 
 
-@torch.no_grad()
-def next_logp(model, ids):
-    """log p(. | ids) from the model run on `ids` alone, unpadded."""
-    return model(torch.tensor([list(ids)])).logits[0, -1].double().log_softmax(-1)
-
-
-def logp_of(model, tok, prompt, text):
-    p_ids, ids = tok(prompt)["input_ids"], tok(prompt + text)["input_ids"]
-    return sum(float(next_logp(model, ids[:t])[ids[t]])
-               for t in range(len(p_ids), len(ids)))
-
-
 def test_answers_read_in_a_padded_batch(model_and_tok):
     model, tok = model_and_tok
     be = HFBackend(model, tok, device="cpu")
@@ -82,7 +73,7 @@ def test_answers_read_in_a_padded_batch(model_and_tok):
     for p, ans, r in zip(PROMPTS, ANSWERS, out, strict=True):
         assert r.ok, r.error
         assert r.meta["answer_logp"] == pytest.approx(
-            [logp_of(model, tok, p, a) for a in ans], abs=TOL)
+            [unpadded_logp(model, tok, p, a) for a in ans], abs=TOL)
 
 
 def test_candidates_and_targets_in_a_padded_batch(model_and_tok):
@@ -101,7 +92,7 @@ def test_candidates_and_targets_in_a_padded_batch(model_and_tok):
         t = out[len(PROMPTS) + k]
         assert t.ok, t.error
         assert t.meta["sum_logp"] == pytest.approx(
-            logp_of(model, tok, p, ANSWERS[k][1]), abs=TOL)
+            unpadded_logp(model, tok, p, ANSWERS[k][1]), abs=TOL)
 
 
 def test_a_reused_prefix_equals_a_full_pass(model_and_tok):

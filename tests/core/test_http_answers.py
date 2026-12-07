@@ -14,7 +14,7 @@ from evalcore import HTTPBackend, Request, sampled_answer_law
 
 httpx = pytest.importorskip("httpx")
 
-from support.http import mock_http  # noqa: E402
+from support.http import mock_http, vllm_server  # noqa: E402
 
 Q = [{"role": "user", "content": "Pick a number."}]
 TOP = [("1", 0.5), ("4", 0.2), (" 4", 0.1), ("To", 0.05)]
@@ -78,7 +78,9 @@ def test_refusals():
     be, _ = backend()
     assert "only 'model'" in be.refusal(
         Request("u", Q, {"temperature": 0.0}, answers=["4", "5"]))
-    assert "prefix" in be.refusal(Request("u", Q, answers=["1", "12"]))
+    # distinct first tokens are disjoint events, as in HFBackend
+    assert be.refusal(Request("u", Q, answers=["1", "12"])) is None
+    assert "string" in be.refusal(Request("u", Q, answers="AB"))
     assert be.refusal(Request("u", Q, {"model": "m"}, answers=["4", "5"])) \
         is None
     plain, _ = mock_http("openai", lambda r: httpx.Response(200, json=reply()))
@@ -110,8 +112,7 @@ def test_a_reply_without_top_logprobs_fails_loudly():
 
 
 def test_vllm_reads_answers_and_sends_max_tokens():
-    from test_vllm import server  # the scripted vLLM server
-    be, seen = server(reply=reply(), answer_top_k=4)
+    be, seen = vllm_server(reply=reply(), answer_top_k=4)
     assert be.identity()["answer_top_k"] == 4
     r = be.complete(Request("u", Q, answers=["4", "1"]))
     assert r.meta["answer_mass"] == pytest.approx(0.7)
@@ -143,3 +144,13 @@ def test_sampled_law_with_nothing_parsed_and_bad_inputs():
         sampled_answer_law(["4"], ["4"], first_word)
     with pytest.raises(ValueError, match="no replies"):
         sampled_answer_law([], ["4", "5"], first_word)
+
+
+def test_vllm_turns_every_truncation_off():
+    """vLLM fills unset sampling params from the model's generation_config
+    (Qwen: top_k 20, top_p 0.8); the read sends each one neutral."""
+    be, seen = vllm_server(reply=reply(), answer_top_k=4)
+    be.complete(Request("u", Q, answers=["4", "1"]))
+    body = json.loads(seen[-1].content)
+    assert (body["temperature"], body["top_p"], body["top_k"], body["min_p"],
+            body["repetition_penalty"]) == (1.0, 1.0, -1, 0.0, 1.0)

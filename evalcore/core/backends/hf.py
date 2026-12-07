@@ -31,6 +31,7 @@ from .base import (
     decode_signature,
     filled,
     merge_params,
+    positive_int,
     refuse_dropped,
     require,
     unread_params,
@@ -155,14 +156,10 @@ class HFBackend(Backend):
                 "so it has no default")
         if not prefix_cache and prefix_slots is not None:
             raise ValueError("prefix_slots is set but prefix_cache is off")
-        if prefix_slots is not None and (
-                not isinstance(prefix_slots, int) or prefix_slots < 1):
-            raise ValueError(f"prefix_slots must be an int >= 1, "
-                             f"got {prefix_slots!r}")
-        if answer_top_k is not None and (
-                not isinstance(answer_top_k, int) or answer_top_k < 1):
-            raise ValueError(f"answer_top_k must be an int >= 1 or None, "
-                             f"got {answer_top_k!r}")
+        if prefix_slots is not None:
+            positive_int("prefix_slots", prefix_slots)
+        if answer_top_k is not None:
+            positive_int("answer_top_k", answer_top_k)
         # how many of the most probable first reply tokens an answers read
         # lists in meta["answer_top"] (None: not listed)
         self.answer_top_k = answer_top_k
@@ -180,6 +177,9 @@ class HFBackend(Backend):
         self._tick = 0
         self._prefix_lock = threading.Lock()
         self._prepare_tokenizer()
+        # whether the tokenizer begins plain text with a BOS, read once by
+        # the first templated prompt (`_prompt_refusal`)
+        self._adds_bos: bool | None = None
         self._check_template()
 
     def identity(self) -> dict[str, Any]:
@@ -202,10 +202,7 @@ class HFBackend(Backend):
                 # off.  K comes with it, since K moves the split points
                 **({"prefix_cache": True, "prefix_slots": self.prefix_slots}
                    if self.prefix_cache else {}),
-                # present only when set, so it adds no key when unset: it
-                # changes what an answers read returns
-                **({"answer_top_k": self.answer_top_k}
-                   if self.answer_top_k is not None else {}),
+                **self._answer_identity(),
                 # the template's variables decide the prompt as its text
                 # does; present only when set
                 **({"chat_template_kwargs": self.chat_template_kwargs}
@@ -294,8 +291,12 @@ class HFBackend(Backend):
         key holds the messages only.  A run on another day would read
         another prompt and still be served this day's cache.  Such a
         template is refused unless the date it writes is pinned: each format
-        it passes to strftime_now is applied to today's date, and the
-        rendered probe prompt must not contain the result."""
+        it passes to strftime_now is applied to today's date, and two probe
+        prompts (a user message, and a system and a user message, where the
+        template accepts a system message) must not contain the result
+        except inside a value of chat_template_kwargs (a date pinned to
+        today is pinned).  A template that writes the date only on some
+        other branch (with tools, say) is not caught."""
         if self.tok is None:
             return
         if not self._templated():
@@ -303,7 +304,7 @@ class HFBackend(Backend):
                 raise ValueError("chat_template_kwargs is set but the "
                                  "tokenizer has no chat template")
             return
-        src = self._template_source()
+        src = str(self.tok.chat_template)
         reserved = sorted(set(self.chat_template_kwargs)
                           & self._RESERVED_TEMPLATE_KEYS)
         if reserved:
@@ -317,12 +318,20 @@ class HFBackend(Backend):
         if "strftime_now" not in src:
             return
         import datetime
+
+        from jinja2 import TemplateError
         fmts = re.findall(r"strftime_now\(\s*[\"']([^\"']+)[\"']\s*\)", src)
-        today = datetime.datetime.now()
-        probe = self._render(Request("template-check",
-                                     [{"role": "user", "content": "x"}]))
-        dated = [today.strftime(f) for f in fmts
-                 if today.strftime(f) in probe]
+        today = [datetime.datetime.now().strftime(f) for f in fmts]
+        pinned = " ".join(str(v) for v in self.chat_template_kwargs.values())
+        user = {"role": "user", "content": "x"}
+        probes = [self._render(Request("template-check", [user]))]
+        try:
+            probes.append(self._render(Request("template-check", [
+                {"role": "system", "content": "s"}, user])))
+        except TemplateError:
+            pass                    # no system role: the user probe stands
+        dated = [d for d in today if d not in pinned
+                 and any(d in probe for probe in probes)]
         if dated or not fmts:
             raise ValueError(
                 f"the chat template writes today's date into the prompt "
@@ -331,10 +340,6 @@ class HFBackend(Backend):
                 f"day would read another prompt from the same cache.  Pin "
                 f"it through chat_template_kwargs, as the template reads it "
                 f"(Llama 3.2: {{'date_string': '26 Jul 2024'}})")
-
-    def _template_source(self) -> str:
-        t = self.tok.chat_template
-        return t if isinstance(t, str) else str(t)
 
     def _prompt_refusal(self, req: Request) -> str | None:
         """Why the rendered prompt of `req` cannot be fed, or None.
@@ -358,8 +363,10 @@ class HFBackend(Backend):
             return None
         if ids[:2] == [bos, bos]:
             return "the rendered prompt begins with two BOS tokens"
-        own = list(self.tok("x", add_special_tokens=True)["input_ids"])
-        if own[:1] == [bos] and ids[:1] != [bos]:
+        if self._adds_bos is None:
+            self._adds_bos = list(self.tok("x", add_special_tokens=True)
+                                  ["input_ids"])[:1] == [bos]
+        if self._adds_bos and ids[:1] != [bos]:
             return ("the chat template writes no BOS, which the tokenizer "
                     "adds to plain text: the model would read a prompt "
                     "without the BOS it was trained with")
@@ -736,7 +743,9 @@ class HFBackend(Backend):
         " A" would be refused although it is one token there.  The refusal
         that remains is real: Phi-4-mini's <|assistant|> strips the
         whitespace after it, so " A" and "A" encode to one token and " A"
-        cannot be read."""
+        cannot be read.  A character written in several byte tokens (an
+        emoji on Llama 3 or Mistral) decodes whole once its last byte is
+        in."""
         prompt, p_ids = self._prompt(req)
         if not p_ids:
             raise Fatal("an answers read needs a non-empty prompt")
@@ -759,10 +768,16 @@ class HFBackend(Backend):
 
     def _pieces(self, p_ids: Sequence[int], seq: Sequence[int]) -> list[str]:
         """The text each token of `seq` adds after the prompt `p_ids`:
-        decode(prompt + seq[:j+1]) minus decode(prompt + seq[:j])."""
-        out, prev = [], self.tok.decode(list(p_ids))
+        text(j + 1) minus text(j), with text(k) = decode(prompt + seq[:k])
+        less any trailing U+FFFD.  A byte token that leaves a character
+        incomplete decodes to U+FFFD, so it adds "" and the token completing
+        the character adds all of it."""
+        def text(k: int) -> str:
+            return self.tok.decode([*p_ids, *seq[:k]]).rstrip("\ufffd")
+
+        out, prev = [], text(0)
         for j in range(len(seq)):
-            cur = self.tok.decode([*p_ids, *seq[:j + 1]])
+            cur = text(j + 1)
             if not cur.startswith(prev):
                 raise Fatal(f"decoding the prompt with answer tokens "
                             f"{list(seq[:j + 1])} rewrites the prompt's text")
@@ -936,16 +951,25 @@ class HFBackend(Backend):
         tokens) followed by t_<j.  So a row prompt + a[:-1] serves every
         factor of a, and a row prompt + n serves every answer whose a[:-1]
         is a prefix of n.  The rows run are the maximal nodes
-        {a[:-1]} under the prefix order: the numbers 4..16 take one row on a
-        tokenizer that writes 10..16 as "1" and a digit (prompt + "1") and
-        one on a tokenizer with a token for each (the prompt).  All rows of
-        a batch are right-padded into one forward, keeping only the
-        positions read (`_kept_forward`).  The log-softmax is taken in fp32,
-        the sums and the normalisation in float64.
+        {a[:-1]} under the prefix order (`_answer_rows`): the numbers 4..16
+        take one row on a tokenizer that writes 10..16 as "1" and a digit
+        (prompt + "1") and one on a tokenizer with a token for each (the
+        prompt).
+
+        One forward per row length (`_answer_logsoftmax`).  A row of length
+        L whose deepest answer has d tokens reads positions L - d .. L - 1,
+        so rows of one length need no padding and keep at most D + 1
+        positions, D the deepest answer: rows x (D + 1) x V logits per
+        forward.  One right-padded forward over rows of different lengths
+        would keep the union of their positions, about B^2 V for B prompts
+        of distinct lengths (2 GB at B = 64 and Gemma's V = 262k in bf16).
+        The log-softmax is taken in fp32, the sums and the normalisation in
+        float64.
 
         `answer_top` (with answer_top_k = k set on the backend) lists the k
-        most probable first reply tokens: ids, decoded tokens and log p."""
-        import torch
+        most probable first reply tokens: ids, the text each adds after the
+        prompt (`_pieces`; "" for a byte that completes no character), and
+        log p."""
 
         def prepare(r: Request) -> tuple[list[int], list[list[int]]]:
             why = self.refusal(r)
@@ -957,28 +981,10 @@ class HFBackend(Backend):
         out, prepared = self._prepared(reqs, prepare)
         if not prepared:
             return filled(out)
-        flat: list[list[int]] = []
-        # per request: (index, n_prompt, answer ids, each answer's flat row,
-        # the number of rows it took)
-        plan: list[tuple[int, list[int], list[list[int]], list[int], int]] = []
-        for i, (p_ids, seqs) in prepared:
-            nodes, which = _answer_rows(seqs)
-            first = len(flat)
-            flat.extend([*p_ids, *n] for n in nodes)
-            plan.append((i, p_ids, seqs, [first + w for w in which],
-                         len(nodes)))
-        reads = sorted({(f, len(p) - 1 + j) for _, p, seqs, rows, _ in plan
-                        for s, f in zip(seqs, rows, strict=True)
-                        for j in range(len(s))})
-        model_in = self._right_padded(flat)
+        flat, plan, reads = _answer_plan(prepared)
         t0 = time.perf_counter()
-        with torch.no_grad():
-            model_out, col = self._kept_forward(
-                model_in, sorted({pos for _, pos in reads}),
-                model_in["input_ids"].device)
+        lsm = self._answer_logsoftmax(flat, reads)
         dt = time.perf_counter() - t0
-        lsm = {(f, pos): model_out.logits[f, col[pos]].float().log_softmax(-1)
-               .cpu() for f, pos in reads}
         for i, p_ids, seqs, rows, n_rows in plan:
             n_p = len(p_ids)
             logp = [math.fsum(float(lsm[(f, n_p - 1 + j)][t])
@@ -996,15 +1002,46 @@ class HFBackend(Backend):
                 "n_prompt": n_p, "truncated": False,
                 "latency_s": dt / len(plan), "backend": "hf"}
             if self.answer_top_k is not None:
-                first = lsm[(rows[0], n_p - 1)]
-                k = min(self.answer_top_k, first.shape[-1])
-                vals, ids = first.topk(k)
-                meta["answer_top"] = {
-                    "ids": ids.tolist(),
-                    "tokens": [self.tok.decode([t]) for t in ids.tolist()],
-                    "logp": vals.tolist()}
+                meta["answer_top"] = self._answer_top(
+                    p_ids, lsm[(rows[0], n_p - 1)])
             out[i] = Response(reqs[i].unit_id, text=None, meta=meta)
         return filled(out)
+
+    def _answer_logsoftmax(self, flat: Sequence[Sequence[int]],
+                           reads: Sequence[tuple[int, int]]
+                           ) -> dict[tuple[int, int], Any]:
+        """log softmax (fp32, on the CPU) at each (row, position) in
+        `reads`, one forward per row length (`_answer_batch`, "One forward
+        per row length")."""
+        import torch
+        needed: dict[int, set[int]] = {}
+        for f, pos in reads:
+            needed.setdefault(f, set()).add(pos)
+        by_len: dict[int, list[int]] = {}
+        for f in sorted(needed):
+            by_len.setdefault(len(flat[f]), []).append(f)
+        out: dict[tuple[int, int], Any] = {}
+        for fs in by_len.values():
+            model_in = self._right_padded([flat[f] for f in fs])  # no pads
+            with torch.no_grad():
+                model_out, col = self._kept_forward(
+                    model_in, sorted(set().union(*(needed[f] for f in fs))),
+                    model_in["input_ids"].device)
+            for k, f in enumerate(fs):
+                for pos in needed[f]:
+                    out[(f, pos)] = (model_out.logits[k, col[pos]].float()
+                                     .log_softmax(-1).cpu())
+        return out
+
+    def _answer_top(self, p_ids: Sequence[int], first: Any) -> dict[str, Any]:
+        """The answer_top_k most probable first reply tokens, from the
+        log-softmax `first` at the last prompt position."""
+        vals, ids = first.topk(min(int(self.answer_top_k or 0),
+                                   first.shape[-1]))
+        return {"ids": ids.tolist(),
+                "tokens": ["".join(self._pieces(p_ids, [t]))
+                           for t in ids.tolist()],
+                "logp": vals.tolist()}
 
     def _reuse_meta(self, n_reused: int, slot: int | None) -> dict[str, Any]:
         return ({"n_prefix_reused": n_reused, "prefix_slot": slot}
@@ -1210,6 +1247,30 @@ def _by_group(reqs: Sequence[Request], keys: Sequence[Any],
         for j, resp in zip(idx, run([reqs[i] for i in idx]), strict=True):
             out[j] = resp
     return filled(out)
+
+
+# per request: its index, prompt ids, answer ids, each answer's row in the
+# flat list, and the number of rows it took
+AnswerPlan = list[tuple[int, list[int], list[list[int]], list[int], int]]
+
+
+def _answer_plan(prepared: Sequence[tuple[int, tuple[list[int],
+                                                     list[list[int]]]]]
+                 ) -> tuple[list[list[int]], AnswerPlan, list[tuple[int, int]]]:
+    """The rows of every request in one flat list (`_answer_rows`), the
+    plan, and each (row, position) a read needs: P - 1 + j for token j of
+    each answer, P the prompt length."""
+    flat: list[list[int]] = []
+    plan: AnswerPlan = []
+    for i, (p_ids, seqs) in prepared:
+        nodes, which = _answer_rows(seqs)
+        first = len(flat)
+        flat.extend([*p_ids, *n] for n in nodes)
+        plan.append((i, p_ids, seqs, [first + w for w in which], len(nodes)))
+    reads = sorted({(f, len(p) - 1 + j) for _, p, seqs, rows, _ in plan
+                    for s, f in zip(seqs, rows, strict=True)
+                    for j in range(len(s))})
+    return flat, plan, reads
 
 
 def _answer_rows(seqs: Sequence[Sequence[int]]

@@ -17,7 +17,15 @@ from evalcore import FunctionProbe, HFBackend, Request
 
 torch = pytest.importorskip("torch")
 
-from support.toy_hf import CharTok, IgnoreKeepLM, KeepLM, SwallowLM, ToyLM  # noqa: E402
+from support.toy_hf import (  # noqa: E402
+    CharTok,
+    IgnoreKeepLM,
+    KeepLM,
+    SwallowLM,
+    ToyLM,
+    cached_tokenizer,
+    next_logp,
+)
 
 MERGES = ("ab",)
 
@@ -88,12 +96,7 @@ def test_an_empty_prompt_is_refused():
 def test_pythia_tokenizer_boundary(monkeypatch):
     """The real convention on the real tokenizer, if it is cached locally:
     answers with a leading space pass, a mid-word split is refused."""
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    transformers = pytest.importorskip("transformers")
-    try:
-        tok = transformers.AutoTokenizer.from_pretrained("EleutherAI/pythia-70m")
-    except OSError:
-        pytest.skip("pythia-70m tokenizer not cached")
+    tok = cached_tokenizer(monkeypatch, "EleutherAI/pythia-70m")
     be = HFBackend(None, tok, device="cpu")
     ids, n_prompt = be._target_ids(req("u", "12 + 34 =", " 1046"))
     assert [tok.decode([i]) for i in ids[n_prompt:]] == [" 10", "46"]
@@ -171,11 +174,6 @@ def test_device_defaults_to_where_the_model_is():
 
 
 # --- candidate scoring and token-id prompts ------------------------------------
-
-@torch.no_grad()
-def next_logp(model, ids):
-    return model(torch.tensor([ids])).logits[0, -1].double().log_softmax(-1)
-
 
 def choice(uid, ids, cands):
     return Request(uid, [], {}, input_ids=ids, candidates=cands)

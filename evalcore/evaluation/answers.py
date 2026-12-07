@@ -6,6 +6,8 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from ..core.backends.base import answers_problem
+
 
 def sampled_answer_law(replies: Sequence[str], answers: Sequence[str],
                        parse: Callable[[str], str | None]) -> dict[str, Any]:
@@ -35,13 +37,12 @@ def sampled_answer_law(replies: Sequence[str], answers: Sequence[str],
     goes through the cluster bootstrap with the prompt as the unit.
 
     `parse` must return an element of `answers` or None; anything else is
-    an error, not a parse failure.  `answers` follows Request.answers: at
-    least two distinct non-empty strings."""
+    an error, not a parse failure.  `answers` is checked as
+    Request.answers is (`answers_problem`)."""
+    bad = answers_problem(answers)
+    if bad is not None:
+        raise ValueError(bad)
     names = list(answers)
-    if len(names) < 2 or len(set(names)) != len(names) \
-            or not all(isinstance(a, str) and a for a in names):
-        raise ValueError(f"answers must be at least two distinct non-empty "
-                         f"strings, got {names!r}")
     if not replies:
         raise ValueError("no replies")
     counts = dict.fromkeys(names, 0)

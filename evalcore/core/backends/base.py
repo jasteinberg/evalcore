@@ -62,7 +62,7 @@ class Request:
     probability of each of a set of allowed replies, each the text of the
     reply's first tokens and of any length in tokens (a leading space is
     part of the answer if wanted): a forced-choice read, which needs
-    `supports_answers` (HFBackend.complete_batch documents the read).
+    `supports_answers` (HFBackend._answer_batch derives the read).
 
     `repeat` and `item_id` are the unit's repeat index and item, set by the
     runner, for a backend whose output depends on them (a sampled
@@ -205,6 +205,9 @@ class Backend:
     # Request.answers (HFBackend).  Any other would generate a reply, and a
     # row without the read would look like one.
     supports_answers = False
+    # how many top first tokens an answers read lists (HFBackend) or reads
+    # from (HTTPBackend); None where the backend has no such setting
+    answer_top_k: int | None = None
     # True only for backends whose adapter can send Request.tools and
     # return the model's calls in meta["tool_calls"].
     supports_tools = False
@@ -228,6 +231,12 @@ class Backend:
             f"JSON-serialisable dict of what determines its outputs (model "
             f"path, revision, settings). It keys the cache and resume, so "
             f"without it two configurations would share results.")
+
+    def _answer_identity(self) -> dict[str, Any]:
+        """answer_top_k when set, since it changes what an answers read
+        returns, and nothing when unset, so it adds no key then."""
+        return ({"answer_top_k": self.answer_top_k}
+                if self.answer_top_k is not None else {})
 
     def _base_identity(self) -> dict[str, Any]:
         """Name and merged-in default params: the part every backend has."""
@@ -314,23 +323,40 @@ def answer_read(logp: Sequence[float | None]) -> dict[str, Any]:
             "answer_complete": complete}
 
 
+def answers_problem(answers: Any) -> str | None:
+    """Why `answers` is not a set of allowed answers, or None: a string
+    (which would be read as its characters, "AB" as "A" and "B"), fewer
+    than two answers, an answer that is not a non-empty string, or a
+    repeated answer.  The one check, for Request.answers and for
+    `sampled_answer_law`."""
+    if isinstance(answers, (str, bytes)):
+        return (f"answers must be a sequence of strings, got the string "
+                f"{answers!r}, which would be read as its characters")
+    names = list(answers)
+    if len(names) < 2:
+        return f"answers has {len(names)} entries: a choice needs at least two"
+    if not all(isinstance(a, str) and a for a in names):
+        return f"every answer must be a non-empty string, got {names!r}"
+    if len(set(names)) != len(names):
+        return f"answers contain repeats: {names!r}"
+    return None
+
+
 def _answers_refusal(req: Request) -> str | None:
     """Why `req.answers` is not a forced choice on any backend, or None:
     combined with `target` or `candidates` (each asks for another read of
-    the same position), fewer than two answers, an answer that is not a
-    non-empty string, or a repeated answer."""
-    answers = list(req.answers or ())
+    the same position), or not a set of allowed answers (`answers_problem`)."""
     other = [f for f, v in (("target", req.target),
                             ("candidates", req.candidates)) if v is not None]
     if other:
         return f"answers cannot be combined with {', '.join(other)}"
-    if len(answers) < 2:
-        return f"answers has {len(answers)} entries: a choice needs at least two"
-    if not all(isinstance(a, str) and a for a in answers):
-        return f"every answer must be a non-empty string, got {answers!r}"
-    if len(set(answers)) != len(answers):
-        return f"answers contain repeats: {answers!r}"
-    return None
+    return answers_problem(req.answers)
+
+
+def positive_int(name: str, value: Any) -> None:
+    """Refuse `value` unless it is an int >= 1 (a bool is not)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an int >= 1, got {value!r}")
 
 
 def checkpoint(model: Any) -> dict[str, Any]:

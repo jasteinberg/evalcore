@@ -153,6 +153,46 @@ class Recorder(torch.nn.Module):
         return torch.cat([input_ids, torch.tensor(new, dtype=torch.long)], 1)
 
 
+# --- references computed without the backend --------------------------------
+
+# fp32 forward against an fp64 log-softmax of the same logits, under
+# different padding and sequence splits: rounding level for these toy and
+# tiny models
+TOL = 1e-5
+
+# prompts and allowed answers, some of several tokens, none a proper prefix
+# of another (CharTok: one token per character)
+CASES = [("12 + 34 =", [" 46", " 47", " 5", " 3"]),
+         ("x =", [" y", " zy", " zz"]),
+         ("1 + 1 + 1 + 1 + 1 =", ["5", "12", "13", "4"])]
+
+
+@torch.no_grad()
+def next_logp(model: torch.nn.Module, ids) -> torch.Tensor:
+    """log p(. | ids) in float64, from the model run on `ids` alone,
+    unpadded."""
+    return model(torch.tensor([list(ids)])).logits[0, -1].double().log_softmax(-1)
+
+
+def unpadded_logp(model: torch.nn.Module, tok, prompt: str, text: str) -> float:
+    """log P(text | prompt): one unpadded forward per token of `text`,
+    tokenised jointly with the prompt."""
+    p_ids, ids = tok(prompt)["input_ids"], tok(prompt + text)["input_ids"]
+    return sum(float(next_logp(model, ids[:t])[ids[t]])
+               for t in range(len(p_ids), len(ids)))
+
+
+def cached_tokenizer(monkeypatch, name: str):
+    """A Hugging Face tokenizer from the local cache only, or skip."""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    import pytest
+    transformers = pytest.importorskip("transformers")
+    try:
+        return transformers.AutoTokenizer.from_pretrained(name)
+    except OSError:
+        pytest.skip(f"{name} tokenizer not cached")
+
+
 def tiny_qwen(vocab: int, n_layers: int, width: int) -> torch.nn.Module:
     """A random-init Qwen2ForCausalLM in float32, eval mode, seed 0."""
     import transformers
