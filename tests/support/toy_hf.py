@@ -34,6 +34,10 @@ class CharTok:
                               else chat_template or "{{ bos_token }}...")
 
     @property
+    def bos_token_id(self) -> int | None:
+        return None if self.bos is None else self.index[self.bos]
+
+    @property
     def eos_token_id(self) -> int:
         # as in transformers: derived from eos_token, so setting the token
         # moves the id

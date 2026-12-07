@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -143,7 +144,9 @@ class HFBackend(Backend):
                  probe: Probe | None = None,
                  prefix_cache: bool = False,
                  prefix_slots: int | None = None,
-                 answer_top_k: int | None = None) -> None:
+                 answer_top_k: int | None = None,
+                 chat_template_kwargs: Mapping[str, Any] | None = None
+                 ) -> None:
         if prefix_cache and prefix_slots is None:
             raise ValueError(
                 "prefix_cache=True needs prefix_slots (how many prompts' "
@@ -167,6 +170,7 @@ class HFBackend(Backend):
         self.output_attentions, self.generate = output_attentions, generate
         self.default_params = dict(default_params or {})
         self.prefix_cache, self.prefix_slots = prefix_cache, prefix_slots
+        self.chat_template_kwargs = dict(chat_template_kwargs or {})
         # per slot: (the cached token ids, their KV cache), or None if empty,
         # and the tick at which it was last used, for LRU eviction
         self._slots: list[tuple[list[int], DynamicCache] | None] = \
@@ -175,6 +179,7 @@ class HFBackend(Backend):
         self._tick = 0
         self._prefix_lock = threading.Lock()
         self._prepare_tokenizer()
+        self._check_template()
 
     def identity(self) -> dict[str, Any]:
         # The checkpoint is named by its path AND the snapshot loaded: a hub
@@ -199,25 +204,17 @@ class HFBackend(Backend):
                 # present only when set, so it adds no key when unset: it
                 # changes what an answers read returns
                 **({"answer_top_k": self.answer_top_k}
-                   if self.answer_top_k is not None else {})}
+                   if self.answer_top_k is not None else {}),
+                # the template's variables decide the prompt as its text
+                # does; present only when set
+                **({"chat_template_kwargs": self.chat_template_kwargs}
+                   if self.chat_template_kwargs else {})}
 
     def refusal(self, req: Request) -> str | None:
-        if req.answers is not None:
-            if req.input_ids is not None:
-                return ("HFBackend reads answers tokenised jointly with the "
-                        "rendered prompt and checked at the join, as a target "
-                        "is, which input_ids cannot be. Give the prompt as "
-                        "messages")
-            if self.probe is not None:
-                return ("HFBackend with a probe does not read answers: the "
-                        "read can take several forward rows per request, and "
-                        "a probe returns one dict per request. Read answers "
-                        "with a backend without a probe")
-            if self.prefix_cache:
-                return ("HFBackend(prefix_cache=True) does not read answers: "
-                        "the read can take several forward rows per request, "
-                        "and prefix reuse feeds one. Read answers with a "
-                        "backend without prefix_cache")
+        bad = (self._prompt_refusal(req) if req.input_ids is None else None) \
+            or self._answers_setting_refusal(req)
+        if bad is not None:
+            return bad
         if self.prefix_cache and req.target is not None:
             return ("HFBackend(prefix_cache=True) does not teacher-force "
                     "targets. Score them with a backend without prefix_cache")
@@ -254,6 +251,118 @@ class HFBackend(Backend):
             self.tok.pad_token = self.tok.eos_token
         if self.tok.pad_token_id is None:
             raise ValueError("tokenizer has neither pad_token nor eos_token")
+
+    def _answers_setting_refusal(self, req: Request) -> str | None:
+        """Why this backend's settings cannot read `req.answers`, or None."""
+        if req.answers is None:
+            return None
+        if req.input_ids is not None:
+            return ("HFBackend reads answers tokenised jointly with the "
+                    "rendered prompt and checked at the join, as a target "
+                    "is, which input_ids cannot be. Give the prompt as "
+                    "messages")
+        if self.probe is not None:
+            return ("HFBackend with a probe does not read answers: the "
+                    "read can take several forward rows per request, and "
+                    "a probe returns one dict per request. Read answers "
+                    "with a backend without a probe")
+        if self.prefix_cache:
+            return ("HFBackend(prefix_cache=True) does not read answers: "
+                    "the read can take several forward rows per request, "
+                    "and prefix reuse feeds one. Read answers with a "
+                    "backend without prefix_cache")
+        return None
+
+    # apply_chat_template arguments the backend sets itself
+    _RESERVED_TEMPLATE_KEYS = frozenset({
+        "conversation", "messages", "tokenize", "add_generation_prompt",
+        "continue_final_message", "return_tensors", "return_dict"})
+
+    def _check_template(self) -> None:
+        """Refuse, at construction, a chat template setting that would make
+        the prompt differ from what the request key says.
+
+        `chat_template_kwargs` are passed to the template as variables
+        (Qwen3's enable_thinking, Llama's date_string).  A name the template
+        never reads is ignored by Jinja without an error, so a misspelt one
+        would leave the default in force: each name must occur in the
+        template's source.
+
+        A template that calls strftime_now writes the day of the run into
+        the prompt (Llama 3.2: "Today Date: 07 Dec 2026"), while the request
+        key holds the messages only.  A run on another day would read
+        another prompt and still be served this day's cache.  Such a
+        template is refused unless the date it writes is pinned: each format
+        it passes to strftime_now is applied to today's date, and the
+        rendered probe prompt must not contain the result."""
+        if self.tok is None:
+            return
+        if not self._templated():
+            if self.chat_template_kwargs:
+                raise ValueError("chat_template_kwargs is set but the "
+                                 "tokenizer has no chat template")
+            return
+        src = self._template_source()
+        reserved = sorted(set(self.chat_template_kwargs)
+                          & self._RESERVED_TEMPLATE_KEYS)
+        if reserved:
+            raise ValueError(f"chat_template_kwargs sets {reserved}, which "
+                             f"HFBackend sets itself")
+        unread = sorted(k for k in self.chat_template_kwargs
+                        if not re.search(rf"\b{re.escape(k)}\b", src))
+        if unread:
+            raise ValueError(f"chat_template_kwargs {unread} do not occur in "
+                             f"the chat template, which would ignore them")
+        if "strftime_now" not in src:
+            return
+        import datetime
+        fmts = re.findall(r"strftime_now\(\s*[\"']([^\"']+)[\"']\s*\)", src)
+        today = datetime.datetime.now()
+        probe = self._render(Request("template-check",
+                                     [{"role": "user", "content": "x"}]))
+        dated = [today.strftime(f) for f in fmts
+                 if today.strftime(f) in probe]
+        if dated or not fmts:
+            raise ValueError(
+                f"the chat template writes today's date into the prompt "
+                f"(strftime_now{': ' + repr(dated[0]) if dated else ''}), "
+                f"which the request key does not hold, so a run on another "
+                f"day would read another prompt from the same cache.  Pin "
+                f"it through chat_template_kwargs, as the template reads it "
+                f"(Llama 3.2: {{'date_string': '26 Jul 2024'}})")
+
+    def _template_source(self) -> str:
+        t = self.tok.chat_template
+        return t if isinstance(t, str) else str(t)
+
+    def _prompt_refusal(self, req: Request) -> str | None:
+        """Why the rendered prompt of `req` cannot be fed, or None.
+
+        A chat template that rejects the messages (Gemma 2's "System role
+        not supported", Mistral's alternating user/assistant roles) raises
+        a Jinja TemplateError: that is a refusal before any call, never a
+        rewritten conversation.  And the BOS: where the tokenizer adds a
+        BOS to plain text, a templated prompt must begin with exactly one,
+        since `_encode` adds none to templated text and the model was
+        trained with one."""
+        if not self._templated():
+            return None
+        from jinja2 import TemplateError
+        try:
+            ids = self._prompt(req)[1]
+        except TemplateError as exc:
+            return f"the chat template refuses these messages: {exc}"
+        bos = self.tok.bos_token_id
+        if bos is None:
+            return None
+        if ids[:2] == [bos, bos]:
+            return "the rendered prompt begins with two BOS tokens"
+        own = list(self.tok("x", add_special_tokens=True)["input_ids"])
+        if own[:1] == [bos] and ids[:1] != [bos]:
+            return ("the chat template writes no BOS, which the tokenizer "
+                    "adds to plain text: the model would read a prompt "
+                    "without the BOS it was trained with")
+        return None
 
     def complete(self, req: Request) -> Response:
         """A single request is a batch of one.  `execute` calls this whenever
@@ -500,7 +609,7 @@ class HFBackend(Backend):
             # tokenize=False returns the rendered string
             return cast(str, self.tok.apply_chat_template(
                 [dict(m) for m in req.messages], tokenize=False,
-                add_generation_prompt=True))
+                add_generation_prompt=True, **self.chat_template_kwargs))
         return "\n\n".join(m["content"] for m in req.messages)
 
     def complete_batch(self, reqs: Sequence[Request]) -> list[Response]:
@@ -598,16 +707,23 @@ class HFBackend(Backend):
         join (`_continuation_ids`), the rule a target follows, so an
         answer's ids are those a target of the same text is scored on.
         Refused: an empty prompt, an answer whose ids do not decode back to
-        its text, and an answer whose ids are a proper prefix of another's
-        (its probability would include the longer one's, since stopping is
-        not read)."""
+        its text after the prompt, and an answer whose ids are a proper
+        prefix of another's (its probability would include the longer one's,
+        since stopping is not read).
+
+        The decode is in context (`_pieces`).  A SentencePiece token decoded
+        alone loses its leading space (Mistral's "▁A" decodes as "A"), so
+        " A" would be refused although it is one token there.  The refusal
+        that remains is real: Phi-4-mini's <|assistant|> strips the
+        whitespace after it, so " A" and "A" encode to one token and " A"
+        cannot be read."""
         prompt, p_ids = self._prompt(req)
         if not p_ids:
             raise Fatal("an answers read needs a non-empty prompt")
         seqs = []
         for a in req.answers or ():
             seq = self._continuation_ids(prompt, p_ids, a, "answer")
-            back = self.tok.decode(seq)
+            back = "".join(self._pieces(p_ids, seq))
             if back != a:
                 raise Fatal(f"answer {a!r} tokenises to {seq}, which decodes "
                             f"back as {back!r}")
@@ -620,6 +736,19 @@ class HFBackend(Backend):
                                 f"of answer {names[j]!r} {u}: P({names[i]!r}) "
                                 f"would include P({names[j]!r})")
         return p_ids, seqs
+
+    def _pieces(self, p_ids: Sequence[int], seq: Sequence[int]) -> list[str]:
+        """The text each token of `seq` adds after the prompt `p_ids`:
+        decode(prompt + seq[:j+1]) minus decode(prompt + seq[:j])."""
+        out, prev = [], self.tok.decode(list(p_ids))
+        for j in range(len(seq)):
+            cur = self.tok.decode([*p_ids, *seq[:j + 1]])
+            if not cur.startswith(prev):
+                raise Fatal(f"decoding the prompt with answer tokens "
+                            f"{list(seq[:j + 1])} rewrites the prompt's text")
+            out.append(cur[len(prev):])
+            prev = cur
+        return out
 
     def _prepared(self, reqs: Sequence[Request],
                   prepare: Callable[[Request], Any]
@@ -810,14 +939,14 @@ class HFBackend(Backend):
         flat: list[list[int]] = []
         # per request: (index, n_prompt, answer ids, each answer's flat row,
         # the number of rows it took)
-        plan: list[tuple[int, int, list[list[int]], list[int], int]] = []
+        plan: list[tuple[int, list[int], list[list[int]], list[int], int]] = []
         for i, (p_ids, seqs) in prepared:
             nodes, which = _answer_rows(seqs)
             first = len(flat)
             flat.extend([*p_ids, *n] for n in nodes)
-            plan.append((i, len(p_ids), seqs, [first + w for w in which],
+            plan.append((i, p_ids, seqs, [first + w for w in which],
                          len(nodes)))
-        reads = sorted({(f, n_p - 1 + j) for _, n_p, seqs, rows, _ in plan
+        reads = sorted({(f, len(p) - 1 + j) for _, p, seqs, rows, _ in plan
                         for s, f in zip(seqs, rows, strict=True)
                         for j in range(len(s))})
         model_in = self._right_padded(flat)
@@ -829,7 +958,8 @@ class HFBackend(Backend):
         dt = time.perf_counter() - t0
         lsm = {(f, pos): model_out.logits[f, col[pos]].float().log_softmax(-1)
                .cpu() for f, pos in reads}
-        for i, n_p, seqs, rows, n_rows in plan:
+        for i, p_ids, seqs, rows, n_rows in plan:
+            n_p = len(p_ids)
             logp = [math.fsum(float(lsm[(f, n_p - 1 + j)][t])
                               for j, t in enumerate(s))
                     for s, f in zip(seqs, rows, strict=True)]
@@ -843,8 +973,7 @@ class HFBackend(Backend):
             mass = math.exp(top) * z
             meta: dict[str, Any] = {
                 "answer_ids": seqs,
-                "answer_tokens": [[self.tok.decode([t]) for t in s]
-                                  for s in seqs],
+                "answer_tokens": [self._pieces(p_ids, s) for s in seqs],
                 "answer_logp": logp, "answer_mass": mass,
                 "answer_leakage": 1.0 - mass,
                 "answer_law": [x / z for x in w],

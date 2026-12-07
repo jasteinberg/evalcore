@@ -152,7 +152,10 @@ def test_agrees_with_teacher_forcing_on_a_tiny_qwen():
             [f.meta["sum_logp"] for f in forced], abs=1e-5)
 
 
-# --- 3. real tokenizers, if cached -----------------------------------------
+# --- 3. real tokenizers and chat templates, if cached -----------------------
+# Only tokenizer and config files are needed.  Gemma's repositories are
+# gated: these cases skip until the licence is accepted and the tokenizer
+# cached.
 
 def _cached_tokenizer(monkeypatch, name):
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
@@ -164,30 +167,152 @@ def _cached_tokenizer(monkeypatch, name):
 
 
 NUMBERS = [str(n) for n in range(4, 17)]
+SYSTEM_AND_USER = [{"role": "system", "content": "Answer with one number."},
+                   {"role": "user", "content": "Pick a number from 4 to 16."}]
+
+# (checkpoint, chat_template_kwargs, whether 10..16 are written digit by
+# digit).  The digit splits are the tokenizers' documented pre-tokenisation:
+# single digits (Qwen, Mistral's SentencePiece and Tekken, Gemma) or runs
+# of up to three (Llama 3, OLMo 2's cl100k, Phi-4's o200k).
+FAMILIES = [
+    ("Qwen/Qwen2.5-0.5B-Instruct", {}, True),
+    ("Qwen/Qwen3-4B", {"enable_thinking": False}, True),
+    ("meta-llama/Llama-3.1-8B-Instruct", {}, False),
+    ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"}, False),
+    ("allenai/OLMo-2-1124-7B-Instruct", {}, False),
+    ("microsoft/Phi-4-mini-instruct", {}, False),
+    ("mistralai/Mistral-7B-Instruct-v0.3", {}, True),
+    ("mistralai/Ministral-8B-Instruct-2410", {}, True),
+    ("google/gemma-3-1b-it", {}, True),
+]
 
 
-@pytest.mark.parametrize("name", ["Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-4B"])
-def test_qwen_writes_10_to_16_as_1_and_a_digit(monkeypatch, name):
+@pytest.mark.parametrize("name, kw, split", FAMILIES,
+                         ids=[f[0].split("/")[1] for f in FAMILIES])
+def test_numbers_on_each_family(monkeypatch, name, kw, split):
     tok = _cached_tokenizer(monkeypatch, name)
+    be = HFBackend(None, tok, device="cpu", chat_template_kwargs=kw)
+    req = Request("u", SYSTEM_AND_USER, answers=NUMBERS)
+    assert be.refusal(req) is None
+    p_ids, seqs = be._answer_ids(req)
+    assert [len(s) for s in seqs] == [1] * 6 + [2 if split else 1] * 7
+    assert ["".join(be._pieces(p_ids, s)) for s in seqs] == NUMBERS
+    rows = _answer_rows(seqs)[0]
+    if split:                   # one row: the prompt + "1"
+        assert len({s[0] for s in seqs[6:]}) == 1
+        assert be._pieces(p_ids, seqs[6][:1]) == ["1"] and len(rows) == 1
+    else:                       # one row: the prompt
+        assert len({s[0] for s in seqs}) == 13 and rows == [[]]
+    # one BOS where the tokenizer uses one, none where it does not
+    bos = tok.bos_token_id
+    own = tok("x", add_special_tokens=True)["input_ids"][:1] == [bos]
+    if own:
+        assert p_ids[0] == bos and p_ids[1] != bos
+
+
+def test_gemma2_refuses_a_system_message(monkeypatch):
+    tok = _cached_tokenizer(monkeypatch, "google/gemma-2-2b-it")
     be = HFBackend(None, tok, device="cpu")
-    _, seqs = be._answer_ids(user("u", "Pick a number from 4 to 16.",
-                                  answers=NUMBERS))
-    one = tok.convert_tokens_to_ids("1")
-    assert [len(s) for s in seqs] == [1] * 6 + [2] * 7
-    assert all(s[0] == one for s in seqs[6:])
-    assert [tok.decode(s) for s in seqs] == NUMBERS
-    assert _answer_rows(seqs)[0] == [[one]]          # one row: prompt + "1"
+    why = be.refusal(Request("u", SYSTEM_AND_USER, answers=["4", "5"]))
+    assert "System role not supported" in why
+    assert be.refusal(Request("u", SYSTEM_AND_USER[1:], answers=["4", "5"])) \
+        is None
 
 
-def test_llama3_writes_each_number_as_one_token(monkeypatch):
+def test_llama32_writes_todays_date_unless_pinned(monkeypatch):
     tok = _cached_tokenizer(monkeypatch, "meta-llama/Llama-3.2-3B-Instruct")
+    with pytest.raises(ValueError, match="today's date"):
+        HFBackend(None, tok, device="cpu")
+    be = HFBackend(None, tok, device="cpu",
+                   chat_template_kwargs={"date_string": "26 Jul 2024"})
+    assert "Today Date: 26 Jul 2024" in be._render(user("u", "hi"))
+    assert be.identity()["chat_template_kwargs"] == {"date_string":
+                                                     "26 Jul 2024"}
+    # Llama 3.1's template has a fixed default date and no clock
+    tok31 = _cached_tokenizer(monkeypatch, "meta-llama/Llama-3.1-8B-Instruct")
+    assert "chat_template_kwargs" not in HFBackend(None, tok31).identity()
+
+
+def test_qwen3_thinking_is_set_through_checked_kwargs(monkeypatch):
+    tok = _cached_tokenizer(monkeypatch, "Qwen/Qwen3-4B")
+    off = HFBackend(None, tok, chat_template_kwargs={"enable_thinking": False})
+    assert off._render(user("u", "hi")).endswith(
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert HFBackend(None, tok)._render(user("u", "hi")).endswith(
+        "<|im_start|>assistant\n")
+    with pytest.raises(ValueError, match="enable_thinkng"):
+        HFBackend(None, tok, chat_template_kwargs={"enable_thinkng": False})
+
+
+def test_a_leading_space_is_read_where_it_is_a_token(monkeypatch):
+    """Mistral's SentencePiece has "▁A" after [/INST]: " A" is one token,
+    distinct from "A".  Phi-4-mini's <|assistant|> strips the whitespace
+    after it, so " A" encodes as "A" and cannot be read."""
+    tok = _cached_tokenizer(monkeypatch, "mistralai/Mistral-7B-Instruct-v0.3")
     be = HFBackend(None, tok, device="cpu")
-    _, seqs = be._answer_ids(user("u", "Pick a number from 4 to 16.",
-                                  answers=NUMBERS))
-    assert [len(s) for s in seqs] == [1] * 13
-    assert len({s[0] for s in seqs}) == 13
-    assert [tok.decode(s) for s in seqs] == NUMBERS
-    assert _answer_rows(seqs)[0] == [[]]             # one row: the prompt
+    p_ids, (a, _) = be._answer_ids(user("u", "A or B?", answers=[" A", " B"]))
+    assert tok.convert_ids_to_tokens(a) == ["▁A"]
+    assert be._pieces(p_ids, a) == [" A"]
+    assert be._answer_ids(user("u", "A or B?", answers=["A", "B"]))[1][0] != a
+    phi = _cached_tokenizer(monkeypatch, "microsoft/Phi-4-mini-instruct")
+    from evalcore.core.backends import Fatal
+    with pytest.raises(Fatal, match="decodes back as 'A'"):
+        HFBackend(None, phi)._answer_ids(user("u", "A or B?",
+                                              answers=[" A", " B"]))
+
+
+# --- chat templates on toy tokenizers ------------------------------------
+
+class TemplateTok(CharTok):
+    """CharTok whose chat template is a function of the messages and the
+    template variables: it refuses a system message, as Gemma 2's does,
+    and writes "^" (the BOS) only if `writes_bos`."""
+
+    def __init__(self, source="{{ messages }}", writes_bos=True, today=None):
+        super().__init__(bos="^", chat_template=source)
+        self.writes_bos, self.today = writes_bos, today
+
+    def apply_chat_template(self, msgs, tokenize=False,
+                            add_generation_prompt=True, **kw):
+        from jinja2 import TemplateError
+        if any(m["role"] == "system" for m in msgs):
+            raise TemplateError("System role not supported")
+        date = kw.get("date_string", self.today)
+        return (("^" if self.writes_bos else "") + (date or "")
+                + "".join(m["content"] for m in msgs))
+
+
+def test_template_refusals_and_bos_checks():
+    tok = TemplateTok()
+    be = HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu")
+    sys_req = Request("u", [{"role": "system", "content": "x"},
+                            {"role": "user", "content": "1 ="}], {})
+    assert "System role not supported" in be.refusal(sys_req)
+    assert be.refusal(user("u", "1 =")) is None
+    nobos = TemplateTok(writes_bos=False)
+    assert "writes no BOS" in HFBackend(None, nobos).refusal(user("u", "1 ="))
+    assert "two BOS" in HFBackend(None, tok).refusal(user("u", "^1 ="))
+
+
+def test_chat_template_kwargs_are_checked():
+    tok = TemplateTok(source="{{ messages }} {{ date_string }}")
+    with pytest.raises(ValueError, match="do not occur"):
+        HFBackend(None, tok, chat_template_kwargs={"date_str": "1 jan"})
+    with pytest.raises(ValueError, match="sets itself"):
+        HFBackend(None, tok, chat_template_kwargs={"tokenize": True})
+    with pytest.raises(ValueError, match="no chat template"):
+        HFBackend(None, CharTok(), chat_template_kwargs={"x": 1})
+
+
+def test_a_template_that_reads_the_clock_is_refused_until_pinned():
+    import datetime
+    src = '{{ date_string | default(strftime_now("%d %m %Y")) }}'
+    today = datetime.datetime.now().strftime("%d %m %Y")
+    tok = TemplateTok(source=src, today=today)
+    with pytest.raises(ValueError, match="today's date"):
+        HFBackend(None, tok)
+    be = HFBackend(None, tok, chat_template_kwargs={"date_string": "1 1 2024"})
+    assert be._render(user("u", "x")) == "^1 1 2024x"
 
 
 # --- 4. refusals -----------------------------------------------------------
