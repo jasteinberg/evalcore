@@ -228,8 +228,11 @@ def export(exp_dirs: Sequence[Path], to: Path, store: Store,
                         found, bad = _request_keys(entry)
                         keys |= found
                         unreadable.update(bad)
+                # rows_hash only where the step recorded one (steps.Done)
                 rec["steps"].setdefault(config, {})[name] = {
-                    **s, "output_hash": fin["output_hash"]}
+                    **s, "output_hash": fin["output_hash"],
+                    **({"rows_hash": fin["rows_hash"]} if "rows_hash" in fin
+                       else {})}
         record["experiments"][exp.name] = rec
     n_cached = 0
     if with_cache:
@@ -350,7 +353,12 @@ def _check_one(name: str, rec: Mapping[str, Any], exp: Path,
                     continue
                 fin = json.loads((store.entry(s["kind"], s["key"])
                                   / FINISHED).read_text())
-                if fin["output_hash"] != s["output_hash"]:
+                # an evalcore run is compared by its rows in any order: with
+                # several workers a rerun writes the same rows in the order
+                # its calls return.  An export made before rows_hash was
+                # recorded is compared by bytes, as it was then.
+                field = "rows_hash" if "rows_hash" in s else "output_hash"
+                if fin[field] != s[field]:
                     problems.append(f"{name}: {config}/{step} reran to "
-                                    f"another output")
+                                    f"another output ({field})")
     return problems

@@ -184,3 +184,53 @@ def test_release_check_checks_every_experiment(ran, tmp_path):
     problems = check_release(tmp_path / "out", [CodeSpec(f"evalcore={repo}@HEAD")],
                              tmp_path / "work")
     assert {p.split(":")[0] for p in problems} == {"e", "e2"}
+
+
+def _tamper(out: Path, step: str, field: str) -> None:
+    """Replace the export's recorded `field` of every config's `step`."""
+    f = out / EXPORT_JSON
+    rec = json.loads(f.read_text())
+    for by_step in rec["experiments"]["e"]["steps"].values():
+        by_step[step][field] = "0" * 64
+    f.write_text(json.dumps(rec))
+
+
+def test_a_rerun_run_is_compared_by_its_rows_not_its_bytes(ran, tmp_path):
+    """The export records a run's rows_hash beside its output_hash.  A rerun
+    run is compared on rows_hash: with the recorded bytes hash made wrong
+    the check still passes (bytes are not compared: a run with several
+    workers writes its rows in another order), with the rows hash made
+    wrong it fails and names it."""
+    repo, store, exp = ran
+    export([exp], tmp_path / "out", store)
+    rec = json.loads((tmp_path / "out" / EXPORT_JSON).read_text())
+    run = rec["experiments"]["e"]["steps"]["echo"]["run"]
+    fin = store.finished(run["kind"], run["key"])
+    assert run["rows_hash"] == fin["rows_hash"]
+    code = [CodeSpec(f"evalcore={repo}@HEAD")]
+    _tamper(tmp_path / "out", "run", "output_hash")
+    assert check_release(tmp_path / "out", code, tmp_path / "w1",
+                         rerun=["run"]) == []
+    _tamper(tmp_path / "out", "run", "rows_hash")
+    problems = check_release(tmp_path / "out", code, tmp_path / "w2",
+                             rerun=["run"])
+    assert len(problems) == 1 and "(rows_hash)" in problems[0]
+
+
+def test_an_export_without_rows_hash_is_compared_by_bytes(ran, tmp_path):
+    """An export made before rows_hash existed records none: its rerun run
+    is compared by output_hash, as it was."""
+    repo, store, exp = ran
+    export([exp], tmp_path / "out", store)
+    f = tmp_path / "out" / EXPORT_JSON
+    rec = json.loads(f.read_text())
+    for by_step in rec["experiments"]["e"]["steps"].values():
+        del by_step["run"]["rows_hash"]
+    f.write_text(json.dumps(rec))
+    code = [CodeSpec(f"evalcore={repo}@HEAD")]
+    assert check_release(tmp_path / "out", code, tmp_path / "w1",
+                         rerun=["run"]) == []
+    _tamper(tmp_path / "out", "run", "output_hash")
+    problems = check_release(tmp_path / "out", code, tmp_path / "w2",
+                             rerun=["run"])
+    assert len(problems) == 1 and "(output_hash)" in problems[0]

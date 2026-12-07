@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .spec import Unit
+from .spec import Unit, digest
 
 MANIFEST_SUFFIX = ".manifest.jsonl"
 
@@ -297,6 +297,34 @@ def read_jsonl(path: str | Path) -> tuple[list[Any], int]:
     return rows, bad
 
 
+def latest_rows(rows: Sequence[Any]) -> list[Any]:
+    """The last row of each unit_id, in the order those rows were written:
+    the rows `to_frame` keeps (a later row supersedes an earlier one, as a
+    re-score does).  Rows without a unit_id count as one unit, as pandas'
+    drop_duplicates counts them."""
+    last = {(r.get("unit_id") if isinstance(r, Mapping) else None): i
+            for i, r in enumerate(rows)}
+    return [rows[i] for i in sorted(last.values())]
+
+
+def rows_digest(path: str | Path) -> str:
+    r"""The identity of what an analysis of the sink at `path` reads: the
+    rows `to_frame` keeps (`latest_rows`), as a set.
+
+    A sink is appended in the order its calls return, so with several
+    workers two runs of one job write the same rows in different orders,
+    and the file's sha256 differs.  The analysis reads the rows, not their
+    order: `to_frame` keeps each unit's last row, and the statistics group
+    by cluster label (stats._cluster_index sorts it).  This digest is
+    therefore of the sorted canonical JSON of the kept rows, so two sinks
+    holding the same kept rows have one digest whatever their order, and
+    two whose kept rows differ (a superseded row in another place) do not.
+    Unreadable lines are left out, as `to_frame` leaves them out."""
+    rows, _ = read_jsonl(path)
+    return digest(sorted(json.dumps(r, sort_keys=True, separators=(",", ":"))
+                         for r in latest_rows(rows)))
+
+
 def _read_records(path: str | Path) -> list[dict]:
     """Tolerant line reader: a truncated or corrupt manifest degrades to the
     records that do parse.  It is a record of intent, and a partial record of
@@ -344,8 +372,7 @@ def to_frame(path: str | Path, drop_errors: bool = False) -> pd.DataFrame:
             f"resume", RuntimeWarning, stacklevel=2)
     if not rows:
         return pd.DataFrame()
-    df = pd.DataFrame(rows)
-    df = df.drop_duplicates(subset="unit_id", keep="last").reset_index(drop=True)
+    df = pd.DataFrame(latest_rows(rows))
     # rows written before `status` existed: derived from `error` alone, the
     # only distinction those rows recorded
     df["status"] = row_status(df)

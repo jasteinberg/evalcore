@@ -7,7 +7,17 @@ Each output lives once, in the store, under its step key:
     <store>/steps/<kind>-<key16>/        the output, FINISHED.json written last
     <workspace>/outputs/<config>/<name>  -> that entry (a relative link)
 
-    key = step.key(upstream)     upstream: {input name: Done(path, output_hash)}
+    key = step.key(upstream)     upstream: {input name: Done(path, output_hash,
+                                                     rows_hash)}
+
+Downstream keys read an input's `key_hash`: its rows_hash where the step
+gives one (an evalcore run: the rows an analysis reads, in any order,
+records.rows_digest), else its output_hash.  A run with several workers
+writes its rows in the order the calls return, so two runs of one job
+differ in bytes but not in rows, and keyed on bytes they would store one
+analysis twice.  output_hash stays the hash of the bytes for every entry,
+and an entry finished before rows_hash existed has none, so what it keys
+downstream is what it keyed when it finished.
 
 The key states what the output IS, so two configs (or two experiments)
 whose step has the same key share one stored output, and a step reruns
@@ -27,9 +37,10 @@ evalcore's own steps (`ExperimentSteps`) are two:
                       reuses the output.  The entry holds the sink, its
                       manifest and events, the calibration, the marker and
                       run.json.  No analyses.
-    evalcore.analyse  key = digest(resolved config, sha256 of the run's
-                      sink).  The entry links the run's sink files and
-                      holds the analysis CSVs and its own run.json.
+    evalcore.analyse  key = digest(resolved config, the run's rows hash:
+                      its kept rows in any order, records.rows_digest).
+                      The entry links the run's sink files and holds the
+                      analysis CSVs and its own run.json.
 
 So editing an analysis reruns only the analysis, with no model calls, and
 two experiments with the same job but different analyses do not write
@@ -49,7 +60,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .core.records import utc_now, write_text_atomic
+from .core.records import rows_digest, utc_now, write_text_atomic
 from .core.spec import digest, file_sha256
 from .pipeline import Experiment
 from .provenance import checkout
@@ -73,9 +84,17 @@ class StepIncomplete(RuntimeError):
 
 @dataclass(frozen=True)
 class Done:
-    """A finished upstream output: where it is and what it holds."""
+    """A finished upstream output: where it is and what it holds.
+    `rows_hash` is None for a step that gives none, and for an entry
+    finished before steps recorded it."""
     path: Path
     output_hash: str
+    rows_hash: str | None = None
+
+    @property
+    def key_hash(self) -> str:
+        """What a downstream key reads (module docstring)."""
+        return self.rows_hash if self.rows_hash is not None else self.output_hash
 
 
 class Step(Protocol):
@@ -97,7 +116,10 @@ class Step(Protocol):
 
     A step may also define release(): run_steps calls it once its config's
     steps are all planned or run, to drop what it holds in memory (a
-    built Experiment holds a local model's weights)."""
+    built Experiment holds a local model's weights).  And rows_hash(out):
+    a hash of the output that ignores what downstream steps do not read
+    (the order of an evalcore sink's rows), recorded beside output_hash
+    and read by downstream keys in its place (`Done.key_hash`)."""
 
     @property
     def kind(self) -> str: ...
@@ -143,10 +165,14 @@ class Store:
         return rec
 
     def finish(self, kind: str, key: str, output_hash: str,
-               note: str | None = None) -> dict[str, Any]:
-        """Write FINISHED.json, last, into the entry."""
+               note: str | None = None, rows_hash: str | None = None
+               ) -> dict[str, Any]:
+        """Write FINISHED.json, last, into the entry.  rows_hash is
+        written only when the step gives one."""
         rec = {"kind": kind, "key": key, "output_hash": output_hash,
                "finished_at": utc_now(), "code": checkout(), "note": note}
+        if rows_hash is not None:
+            rec["rows_hash"] = rows_hash
         text = json.dumps(rec, indent=2, sort_keys=True) + "\n"
         write_text_atomic(self.entry(kind, key) / FINISHED, text)
         return rec
@@ -296,13 +322,18 @@ def run_steps(exp_dir: Path, store: Store,
                     reason += f"; previous kept as {aside.name}" if aside else ""
                 entry.mkdir(parents=True, exist_ok=True)
                 note = step.run(entry, upstream)
+                rows_of = getattr(step, "rows_hash", None)  # optional (Step)
                 fin = store.finish(step.kind, key, step.output_hash(entry),
-                                   note)
+                                   note, rows_of(entry) if rows_of is not None
+                                   else None)
                 status = "ran"
                 if note:
                     reason += f"; {note}"
             if fin is not None and status in ("done", "ran"):
-                done[me] = Done(entry, fin["output_hash"])
+                # an entry finished before rows_hash was recorded has none
+                done[me] = Done(entry, fin["output_hash"],
+                                fin["rows_hash"] if "rows_hash" in fin
+                                else None)
                 used.setdefault((step.kind, key), me)
                 if mode != "dry-run":
                     link(exp_dir / OUTPUTS / config / step.name, entry)
@@ -464,6 +495,9 @@ class _RunStep:
     def output_hash(self, out: Path) -> str:
         return file_sha256(out / SINK)
 
+    def rows_hash(self, out: Path) -> str:
+        return rows_digest(out / SINK)
+
     def release(self) -> None:
         self.owner._built.clear()
 
@@ -483,7 +517,7 @@ class _AnalyseStep:
 
     def key(self, upstream: Mapping[str, Done]) -> str:
         return digest({"config": self.owner.resolved(upstream),
-                       "rows": upstream[self.owner.run_name].output_hash})
+                       "rows": upstream[self.owner.run_name].key_hash})
 
     def run(self, out: Path, upstream: Mapping[str, Done]) -> None:
         run_dir = upstream[self.owner.run_name].path
@@ -530,7 +564,7 @@ class PythonExperiments:
         default_factory=dict, init=False, repr=False)
 
     def _experiments(self, upstream: Mapping[str, Done]) -> dict[str, Experiment]:
-        k = digest({i: d.output_hash for i, d in sorted(upstream.items())})
+        k = digest({i: d.key_hash for i, d in sorted(upstream.items())})
         if k not in self._built:
             exps = dict(self.build(upstream))
             bad = [n for n in exps if not NAME.match(n)]
@@ -551,9 +585,17 @@ class PythonExperiments:
         return "; ".join(n for n in notes if n) or None
 
     def output_hash(self, out: Path) -> str:
-        return digest({f.name: file_sha256(f) for f in sorted(out.glob("*.jsonl"))
-                       if not f.name.endswith((".events.jsonl",
-                                               ".manifest.jsonl"))})
+        return digest({f.name: file_sha256(f) for f in _sinks(out)})
+
+    def rows_hash(self, out: Path) -> str:
+        return digest({f.name: rows_digest(f) for f in _sinks(out)})
+
+
+def _sinks(out: Path) -> list[Path]:
+    """The sinks of a StepsExperiments entry, without their event logs and
+    manifests."""
+    return [f for f in sorted(out.glob("*.jsonl"))
+            if not f.name.endswith((".events.jsonl", ".manifest.jsonl"))]
 
 
 StepFunction = Callable[[Mapping[str, Done], Path], None]
@@ -564,7 +606,7 @@ class FunctionStep:
     """A Python function of the upstream outputs that writes files into its
     entry (a cross-run analysis, a report).
 
-        key = digest({"config": config, "inputs": {input: output_hash}})
+        key = digest({"config": config, "inputs": {input: key_hash}})
 
     `config` states every value that changes the result (seeds, criteria,
     thresholds) as JSON; the function's code is not in the key, like any
@@ -578,7 +620,7 @@ class FunctionStep:
 
     def key(self, upstream: Mapping[str, Done]) -> str:
         return digest({"config": dict(self.config),
-                       "inputs": {i: d.output_hash
+                       "inputs": {i: d.key_hash
                                   for i, d in sorted(upstream.items())}})
 
     def run(self, out: Path, upstream: Mapping[str, Done]) -> None:
