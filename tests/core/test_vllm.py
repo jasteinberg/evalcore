@@ -32,6 +32,7 @@ def served(root: str = "/models/qwen-7b", name: str = "qwen") -> dict:
 
 def server(url: str = "http://10.0.0.7:8000", models: dict | None = None,
            revision: str | None = "abc123", api_key: str | None = None,
+           reply: dict | None = None, answer_top_k: int | None = None,
            ) -> tuple[VLLMBackend, list[Any]]:
     """A VLLMBackend whose client reaches a scripted server, and the list
     of requests it received."""
@@ -42,10 +43,11 @@ def server(url: str = "http://10.0.0.7:8000", models: dict | None = None,
         seen.append(req)
         if req.url.path == "/v1/models":
             return httpx.Response(200, json=models)
-        return httpx.Response(200, json=REPLY)
+        return httpx.Response(200, json=REPLY if reply is None else reply)
 
     be = VLLMBackend(url, revision=revision, api_key=api_key,
-                     default_params={"model": "qwen", "max_tokens": 8})
+                     default_params={"model": "qwen", "max_tokens": 8},
+                     answer_top_k=answer_top_k)
     be._client_args = {**be._client_args,
                        "transport": httpx.MockTransport(handle)}
     be.client.close()

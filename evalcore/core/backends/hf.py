@@ -26,6 +26,7 @@ from .base import (
     Fatal,
     Request,
     Response,
+    answer_read,
     checkpoint,
     decode_signature,
     filled,
@@ -927,7 +928,8 @@ class HFBackend(Backend):
         every read because the law alone hides it: a model that puts 3 % on
         the allowed answers and begins its reply otherwise still has a law
         summing to 1.  answer_complete is True: every answer is read here
-        (a backend reading only some would set it False).
+        (`answer_read` holds the arithmetic, shared with HTTPBackend's
+        partial read).
 
         Forward rows.  The factor p(t_j | prompt, t_<j) is the logit at
         position P - 1 + j of any sequence that begins with the prompt (P
@@ -982,21 +984,15 @@ class HFBackend(Backend):
             logp = [math.fsum(float(lsm[(f, n_p - 1 + j)][t])
                               for j, t in enumerate(s))
                     for s, f in zip(seqs, rows, strict=True)]
-            top = max(logp)
-            if top == -math.inf:
-                out[i] = Response(reqs[i].unit_id, error=(
-                    "fatal: every answer has probability 0"))
+            try:
+                read = answer_read(logp)
+            except Fatal as exc:
+                out[i] = Response(reqs[i].unit_id, error=f"fatal: {exc}")
                 continue
-            w = [math.exp(v - top) for v in logp]
-            z = math.fsum(w)
-            mass = math.exp(top) * z
             meta: dict[str, Any] = {
-                "answer_ids": seqs,
+                **read, "answer_ids": seqs,
                 "answer_tokens": [self._pieces(p_ids, s) for s in seqs],
-                "answer_logp": logp, "answer_mass": mass,
-                "answer_leakage": 1.0 - mass,
-                "answer_law": [x / z for x in w],
-                "answer_complete": True, "answer_rows": n_rows,
+                "answer_rows": n_rows,
                 "n_prompt": n_p, "truncated": False,
                 "latency_s": dt / len(plan), "backend": "hf"}
             if self.answer_top_k is not None:

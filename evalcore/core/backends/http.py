@@ -22,6 +22,7 @@ from .base import (
     Response,
     ToolSpec,
     Transient,
+    answer_read,
     merge_params,
     refuse_unread,
     require,
@@ -407,6 +408,10 @@ def _retry_after(r: httpx.Response) -> float | None:
     return None
 
 
+# the flavours whose replies carry the top log probabilities of each
+# generated token (logprobs, top_logprobs): an answers read is possible there
+TOP_LOGPROB_FLAVOURS = frozenset({"openai", "vllm"})
+
 ADAPTERS = {"anthropic": (_anthropic_adapter, _anthropic_parse),
             "openai": (_openai_adapter, _openai_parse),
             "gemini": (_gemini_adapter, _gemini_parse),
@@ -437,7 +442,12 @@ def auth_headers(flavour: str, key: str) -> dict[str, str]:
 class HTTPBackend(Backend):
     """Thread-safe chat-completions client.  Classifies 408/409/429/5xx and
     transport errors as Transient and everything else as Fatal, so the retry
-    policy is decided once here rather than at each call site."""
+    policy is decided once here rather than at each call site.
+
+    `answer_top_k = k` turns on a partial read of `Request.answers` for the
+    flavours whose replies carry top log probabilities (openai, vllm):
+    `_answer_read` documents it.  It is off by default, and refused for the
+    other flavours."""
 
     name = "http"
     supports_tools = True
@@ -447,7 +457,8 @@ class HTTPBackend(Backend):
     def __init__(self, flavour: str = "anthropic", api_key: str | None = None,
                  base_url: str | None = None, timeout: float = 120.0,
                  extra_headers: Mapping[str, str] | None = None,
-                 default_params: Mapping[str, Any] | None = None) -> None:
+                 default_params: Mapping[str, Any] | None = None,
+                 answer_top_k: int | None = None) -> None:
         import httpx
         if flavour not in ADAPTERS:
             raise ValueError(f"flavour must be one of {sorted(ADAPTERS)}")
@@ -467,6 +478,16 @@ class HTTPBackend(Backend):
             headers |= auth_headers(flavour, key)
         headers |= dict(extra_headers or {})
         self.flavour = flavour
+        if answer_top_k is not None:
+            if flavour not in TOP_LOGPROB_FLAVOURS:
+                raise ValueError(f"answer_top_k needs top log probabilities, "
+                                 f"which only {sorted(TOP_LOGPROB_FLAVOURS)} "
+                                 f"return; the {flavour} adapter reads none")
+            if not isinstance(answer_top_k, int) or answer_top_k < 1:
+                raise ValueError(f"answer_top_k must be an int >= 1, got "
+                                 f"{answer_top_k!r}")
+        self.answer_top_k = answer_top_k
+        self.supports_answers = answer_top_k is not None
         if base_url is None and flavour not in self.BASES:
             raise ValueError(f"flavour {flavour!r} needs a base_url")
         self.base_url = base_url or self.BASES[flavour]
@@ -496,14 +517,37 @@ class HTTPBackend(Backend):
         # extra_headers are left out on purpose: they carry auth and
         # tracing, and keying on them would re-run a sweep for a new key.
         return {**self._base_identity(), "flavour": self.flavour,
-                "base_url": self.base_url}
+                "base_url": self.base_url, **self._answer_identity()}
 
-    def complete(self, req: Request) -> Response:
+    def _answer_identity(self) -> dict[str, Any]:
+        """answer_top_k when set (it decides which answers are read), so
+        it adds no key when unset."""
+        return ({"answer_top_k": self.answer_top_k}
+                if self.answer_top_k is not None else {})
+
+    def refusal(self, req: Request) -> str | None:
+        base = super().refusal(req)
+        if base is not None or req.answers is None:
+            return base
+        extra = sorted(set(req.params) - {"model"})
+        if extra:
+            return (f"an answers read sends its own params; the request sets "
+                    f"{extra} (only 'model' is read)")
+        if req.tools:
+            return "an answers read sends no tools"
+        answers = list(req.answers)
+        for a in answers:
+            for b in answers:
+                if a != b and b.startswith(a):
+                    return (f"answer {a!r} is a prefix of answer {b!r}: over "
+                            f"an API the tokens are unknown, so the two reads "
+                            f"could overlap")
+        return None
+
+    def _post(self, path: str, body: JSONDict) -> tuple[Any, float]:
+        """POST `body`, record the rate-limit headers, classify errors;
+        the reply's JSON and the latency."""
         import httpx
-        params = merge_params(self.default_params, req.params)
-        model = require(params, "model", self.flavour)
-        params.pop("model")
-        path, body = self.adapt(model, req.messages, params, req.tools)
         t0 = time.perf_counter()
         try:
             r = self._http().post(path, json=body)
@@ -513,10 +557,69 @@ class HTTPBackend(Backend):
         self.last_rate_limits = {k: v for k, v in r.headers.items()
                                  if any(c in k.lower() for c in RATE_LIMIT_CUES)}
         _raise_for_status(r)
-        text, meta = self.parse(r.json())
+        return r.json(), dt
+
+    def complete(self, req: Request) -> Response:
+        if req.answers is not None:
+            return self._answer_read(req)
+        params = merge_params(self.default_params, req.params)
+        model = require(params, "model", self.flavour)
+        params.pop("model")
+        path, body = self.adapt(model, req.messages, params, req.tools)
+        js, dt = self._post(path, body)
+        text, meta = self.parse(js)
         return Response(req.unit_id, text=text,
                         meta={**meta, "latency_s": dt, "backend": self.flavour,
                               "model": model})
+
+    def _answer_read(self, req: Request) -> Response:
+        r"""A partial forced-choice read from the provider's top-k log
+        probabilities of the first reply token.
+
+        One call with max_tokens = 1, logprobs on and top_logprobs = k.
+        Answer a is read when exactly one of the k listed tokens has text
+        a: then log P(a) is that token's log probability, the probability
+        that the reply begins with that token.  Otherwise it is None, never
+        imputed.  An answer longer than one token is never read this way,
+        whatever its first token, nor is a one-token answer outside the top
+        k.  A provider whose tokenizer splits a differently from how a model
+        would write it puts that mass outside the read, as HFBackend's
+        read does.  `answer_read` gives mass, leakage and law; with any
+        answer unread the mass is a lower bound and the law None.
+        `answer_top` lists the k tokens and their log p: the k-th is an
+        upper bound on the first-token log p of every token not listed.
+
+        The call samples at temperature 1 with no top_p, where the
+        log probabilities a provider reports before and after its sampling
+        transforms coincide (vLLM can report either; OpenAI does not say
+        which): both are log softmax(z).  The sampled token itself is not
+        used.  Only `model` is read from the request params, and the
+        backend's defaults (a generation budget) do not apply."""
+        assert self.answer_top_k is not None, "refusal() checks this"
+        model = require(merge_params(self.default_params, req.params),
+                        "model", self.flavour)
+        sent = {"max_tokens": 1, "temperature": 1.0, "logprobs": True,
+                "top_logprobs": self.answer_top_k}
+        path, body = self.adapt(model, req.messages, sent, None)
+        js, dt = self._post(path, body)
+        _, meta = self.parse(js)
+        content = (meta.get("logprobs") or {}).get("content") or []
+        if not content or not content[0].get("top_logprobs"):
+            raise Fatal("the reply has no top_logprobs for its first token")
+        top = content[0]["top_logprobs"]
+        logp: list[float | None] = []
+        for a in req.answers or ():
+            hits = [float(t["logprob"]) for t in top if t["token"] == a]
+            if len(hits) > 1:
+                raise Fatal(f"{len(hits)} of the top tokens have the text of "
+                            f"answer {a!r}")
+            logp.append(hits[0] if hits else None)
+        return Response(req.unit_id, text=None, meta={
+            **answer_read(logp),
+            "answer_top": {"tokens": [t["token"] for t in top],
+                           "logp": [float(t["logprob"]) for t in top]},
+            "in_tokens": meta.get("in_tokens"), "truncated": False,
+            "latency_s": dt, "backend": self.flavour, "model": model})
 
     def close(self) -> None:
         self.client.close()
@@ -549,10 +652,12 @@ class VLLMBackend(HTTPBackend):
     def __init__(self, base_url: str, *, revision: str | None,
                  api_key: str | None = None, timeout: float = 120.0,
                  extra_headers: Mapping[str, str] | None = None,
-                 default_params: Mapping[str, Any] | None = None) -> None:
+                 default_params: Mapping[str, Any] | None = None,
+                 answer_top_k: int | None = None) -> None:
         super().__init__("vllm", api_key=api_key, base_url=base_url,
                          timeout=timeout, extra_headers=extra_headers,
-                         default_params=default_params)
+                         default_params=default_params,
+                         answer_top_k=answer_top_k)
         self.revision = revision
         self._served: list[dict[str, Any]] | None = None
 
@@ -582,7 +687,7 @@ class VLLMBackend(HTTPBackend):
 
     def identity(self) -> dict[str, Any]:
         return {**self._base_identity(), "served": self.served(),
-                "revision": self.revision}
+                "revision": self.revision, **self._answer_identity()}
 
     def refusal(self, req: Request) -> str | None:
         base = super().refusal(req)

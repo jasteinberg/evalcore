@@ -14,6 +14,7 @@ throughput from a real batched forward, with the runner at one worker.
 
 from __future__ import annotations
 
+import math
 import random
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -279,6 +280,38 @@ class Backend:
 
     def close(self) -> None:
         pass
+
+
+def answer_read(logp: Sequence[float | None]) -> dict[str, Any]:
+    r"""The forced-choice read from log P(a) of each answer, in the order
+    given: None for an answer the backend could not read, never imputed.
+
+        answer_mass = sum_a P(a),   answer_leakage = 1 - answer_mass,
+        answer_law[a] = P(a) / answer_mass,
+
+    computed as a log-sum-exp in float64.  With every answer read,
+    answer_complete is True.  With some unread it is False, answer_mass is
+    the sum over the answers read (a lower bound on the mass, so
+    answer_leakage is an upper bound), and answer_law is None: a law
+    renormalised over the answers read is not the law over the answers.
+    Raises Fatal when every answer was read and each has probability 0,
+    where the law is undefined."""
+    read = [v for v in logp if v is not None]
+    complete = len(read) == len(logp)
+    top = max(read, default=-math.inf)
+    if top == -math.inf:
+        if complete:
+            raise Fatal("every answer has probability 0")
+        return {"answer_logp": list(logp), "answer_mass": 0.0,
+                "answer_leakage": 1.0, "answer_law": None,
+                "answer_complete": False}
+    w = [math.exp(v - top) for v in read]
+    z = math.fsum(w)
+    mass = math.exp(top) * z
+    return {"answer_logp": list(logp), "answer_mass": mass,
+            "answer_leakage": 1.0 - mass,
+            "answer_law": [x / z for x in w] if complete else None,
+            "answer_complete": complete}
 
 
 def _answers_refusal(req: Request) -> str | None:

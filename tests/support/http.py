@@ -25,6 +25,7 @@ OK_REPLY = {
 def mock_http(flavour: str,
               handler: Callable[[httpx.Request], httpx.Response],
               default_params: dict | None = None, api_key: str = "k",
+              answer_top_k: int | None = None,
               ) -> tuple[HTTPBackend, list[httpx.Request]]:
     """An HTTPBackend whose client sends every request to `handler`, and the
     list of requests it sent (in order).  `default_params` defaults to model
@@ -37,7 +38,7 @@ def mock_http(flavour: str,
 
     be = HTTPBackend(flavour, api_key=api_key, default_params=(
         {"model": "m", "max_tokens": 8} if default_params is None
-        else default_params))
+        else default_params), answer_top_k=answer_top_k)
     real = be.client
     be.client = httpx.Client(base_url=real.base_url, headers=real.headers,
                              transport=httpx.MockTransport(record))

@@ -37,6 +37,7 @@ The package in three layers, each importable on its own:
     stats        cluster/paired bootstrap, ICC, n_eff, multiple comparisons
     curves       curves along a model axis: chi, composition, crossings
     attrition    the six-state accounting of a plan
+    answers      the forced-choice law from sampled, parsed replies
     retrieval    recall@k, hit@k, nDCG@k, MRR with cluster intervals
     judges       judge error rates, debiasing, agreement, majority verdict
     baselines    trivial-predictor floors and headroom
@@ -123,6 +124,7 @@ from .core.search import (
 from .core.shards import merge_shards, shard_from_env, shard_from_k8s, shard_path
 from .core.spec import Cell, Item, Unit, canonical, digest, grid, units
 from .core.tools import Tool, ToolContext, ToolInputError, ToolUnavailable
+from .evaluation.answers import sampled_answer_law
 from .evaluation.attrition import attrition
 from .evaluation.baselines import (
     floors,
@@ -197,6 +199,7 @@ __all__ = [  # noqa: RUF022 - grouped by layer, for readers
     "BootResult", "cluster_bootstrap", "paired_bootstrap", "paired_pvalue",
     "icc1", "effective_n", "wilson_interval", "mcnemar_exact",
     "benjamini_hochberg", "holm", "summarize", "attrition",
+    "sampled_answer_law",
     # curves
     "axis_curves", "axis_data", "axis_bootstrap", "value_curves", "crossing",
     "composition", "susceptibility", "subsampled_sharpness", "explode_tokens",
