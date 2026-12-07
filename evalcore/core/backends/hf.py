@@ -633,11 +633,28 @@ class HFBackend(Backend):
         return text, self._encode(text)
 
     def _render(self, req: Request) -> str:
+        """The prompt as text.  Messages ending in an assistant message
+        are an answer prefix: the template opens the assistant turn, writes
+        the message and leaves the turn open (continue_final_message), so
+        the reply continues the prefix.  Rendered as a finished turn, the
+        prefix would be closed and a new, empty assistant turn opened after
+        it, and the model would answer after its own finished message.
+        Whitespace at the end of the prefix is dropped by the template
+        (transformers locates the message by its stripped text), so a space
+        between prefix and answer belongs to the answer's forms
+        (`leading_space_forms`)."""
         if self._templated():
+            msgs = [dict(m) for m in req.messages]
+            # the call without a prefix is unchanged, so a request that ends
+            # with a user turn renders as it always did
+            open_turn: dict[str, Any] = ({"add_generation_prompt": False,
+                          "continue_final_message": True}
+                         if msgs and msgs[-1].get("role") == "assistant"
+                         else {"add_generation_prompt": True})
             # tokenize=False returns the rendered string
             return cast(str, self.tok.apply_chat_template(
-                [dict(m) for m in req.messages], tokenize=False,
-                add_generation_prompt=True, **self.chat_template_kwargs))
+                msgs, tokenize=False, **open_turn,
+                **self.chat_template_kwargs))
         return "\n\n".join(m["content"] for m in req.messages)
 
     def complete_batch(self, reqs: Sequence[Request]) -> list[Response]:

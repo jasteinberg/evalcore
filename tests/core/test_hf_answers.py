@@ -635,3 +635,45 @@ def test_leading_space_forms_on_each_family(monkeypatch, name, kw, split,
     flat = [f for c in leading_space_forms(NUMBERS) for f in c]
     assert ["".join(be._pieces(p_ids, s)) for s in seqs] == flat
     assert len({tuple(s) for s in seqs}) == len(seqs)
+
+
+# --- an answer prefix: a final assistant message left open -------------------
+
+PREFIXED = [{"role": "user", "content": "How many red marbles?"},
+            {"role": "assistant", "content": "Number of red marbles:"}]
+
+
+@pytest.mark.parametrize("name, kw", [
+    ("Qwen/Qwen2.5-0.5B-Instruct", {}),
+    ("Qwen/Qwen3-4B", {"enable_thinking": False}),
+    ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"}),
+    ("mistralai/Mistral-7B-Instruct-v0.3", {}),
+    ("google/gemma-3-1b-it", {})])
+def test_a_final_assistant_message_is_an_open_prefix(monkeypatch, name, kw):
+    """The rendered prompt is the template's rendering of the user turn
+    with its generation prompt, followed by the prefix and nothing else:
+    no end-of-turn token and no second assistant header."""
+    tok = cached_tokenizer(monkeypatch, name)
+    be = HFBackend(None, tok, chat_template_kwargs=kw)
+    opened = tok.apply_chat_template(PREFIXED[:1], tokenize=False,
+                                     add_generation_prompt=True, **kw)
+    text = be._render(Request("u", PREFIXED))
+    assert text.endswith("Number of red marbles:")
+    assert text.startswith(opened.rstrip())
+    assert text.count("Number of red marbles:") == 1
+    # numbers read after the prefix, both spacings, as distinct sequences
+    from evalcore import leading_space_forms
+    p_ids, seqs = be._answer_ids(Request(
+        "u", PREFIXED, answers=leading_space_forms(["4", "12"])))
+    assert ["".join(be._pieces(p_ids, s)) for s in seqs] == ["4", " 4", "12",
+                                                              " 12"]
+
+
+def test_a_prefix_on_a_toy_template_is_continued():
+    """Without a template the messages are joined as text, so the prefix is
+    already the end of the prompt."""
+    tok = CharTok()
+    be = HFBackend(None, tok)
+    assert be._render(Request("u", [{"role": "user", "content": "q"},
+                                    {"role": "assistant", "content": "a="}])
+                      ) == "q\n\na="

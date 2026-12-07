@@ -4,10 +4,19 @@ leave: rebuilding it from this package must reproduce its tracked files.
 The expected values are the committed files themselves; they are kept
 from going stale by this test, not derived from the code under test.
 Only the build-specific values differ (the commit, the build hash, the
-time and the installed versions), and those are compared by structure."""
+time and the installed versions), and those are compared by structure.
+
+One value in steps.json depends on thread timing: an analyse step's key
+is digest(resolved config, sha256 of the run's sink), and the run writes
+rows as its 8 workers return them, so a loaded machine can write the same
+rows in another order (seen: 4 of 8 rebuilds under CPU load gave other
+analyse keys, the run key unchanged).  That key is checked against its
+definition on the sink this rebuild wrote, and the sink's rows, in any
+order, against those behind the committed keys."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -17,10 +26,16 @@ from pathlib import Path
 
 from support.gitrepos import PACKAGE, clean_env, git, ws
 
+from evalcore.core.spec import digest, file_sha256
+
 REPO = PACKAGE.parent
 DEMO = REPO / "examples" / "echo-demo"
 EXAMPLE_FILES = ("configs/config.py", "make_tasks.py")
 BUILD_SPECIFIC = ("build.json", "configs/SOURCE.json")
+# sha256 of the run sink's lines sorted: the rows of the rebuild whose
+# steps.json equals the committed one byte for byte (written out 7 Dec 2026)
+ROWS_SORTED_SHA256 = ("6d8cc785d52019cc12ff38874089e578"
+                      "0236b4822a602cbcbea61eca93601987")
 
 
 def tracked(root: Path) -> list[str]:
@@ -56,8 +71,28 @@ def test_echo_demo_is_reproduced(tmp_path):
                   & set(q.relative_to(exp).parts))
     assert made == files
     for rel in files:
-        if rel not in BUILD_SPECIFIC:
+        if rel not in (*BUILD_SPECIFIC, "steps.json"):
             assert (exp / rel).read_bytes() == (DEMO / rel).read_bytes(), rel
+
+    # steps.json: everything but the analyse keys as committed
+    old, new = (json.loads((d / "steps.json").read_text()) for d in (DEMO, exp))
+    keys = {c: new[c]["analyse"].pop("key") for c in new}
+    for c in old:
+        old[c]["analyse"].pop("key")
+    assert new == old
+    # the rows: those behind the committed keys, in whatever order
+    (run,) = {s["run"]["key"] for s in new.values()}
+    sink = store / "steps" / f"evalcore.run-{run[:16]}" / "rows.jsonl"
+    lines = sorted(sink.read_text().splitlines(keepends=True))
+    assert hashlib.sha256("".join(lines).encode()).hexdigest() \
+        == ROWS_SORTED_SHA256
+    # each analyse key by its definition, on the sink this rebuild wrote
+    for c, s in new.items():
+        resolved = json.loads((DEMO / "resolved_configs"
+                               / f"{c}-{s['analyse']['resolved']}"
+                               / "config.json").read_text())
+        assert keys[c] == digest({"config": resolved,
+                                  "rows": file_sha256(sink)}), c
 
     old, new = (json.loads((d / "configs/SOURCE.json").read_text())
                 for d in (DEMO, exp))
