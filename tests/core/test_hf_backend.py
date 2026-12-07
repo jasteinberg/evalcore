@@ -254,7 +254,7 @@ def test_a20_one_bos_under_a_chat_template_on_every_encode_path(path):
         path, {})
     out = be.complete_batch([user("a", "ab", **kw), user("b", "abcdef", **kw)])
     assert all(r.ok for r in out), [r.error for r in out]
-    # candidates run one forward per prompt length: every forward's rows
+    # candidates may run several forwards (by length): every forward's rows
     rows = (model.generate_calls[0]["input_ids"] if path == "generate"
             else [row for call in model.forward_ids for row in call])
     assert len(rows) == 2

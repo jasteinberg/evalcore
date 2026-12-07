@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from ..hooks import check_counts, hooked
 from ..spec import digest
@@ -39,6 +39,25 @@ from .base import (
     weight_dtypes,
 )
 from .probe import FunctionProbe, Probe
+
+CHOICE_LENGTHS = 8
+"""The most distinct prompt lengths in one candidates forward
+(HFBackend._choice_batch)."""
+
+_Row = TypeVar("_Row", bound=tuple)
+
+
+def _length_groups(rows: Sequence[_Row]) -> list[list[_Row]]:
+    """`rows` (whose element 1 is the prompt ids) in groups of at most
+    CHOICE_LENGTHS distinct prompt lengths: the lengths sorted and cut into
+    runs of adjacent lengths, so a group's padding is the spread of its own
+    lengths.  Rows of one length stay in one group, in their order."""
+    by_len: dict[int, list[_Row]] = {}
+    for r in rows:
+        by_len.setdefault(len(r[1]), []).append(r)
+    lengths = sorted(by_len)
+    return [[r for n in lengths[j:j + CHOICE_LENGTHS] for r in by_len[n]]
+            for j in range(0, len(lengths), CHOICE_LENGTHS)]
 
 
 class HFBackend(Backend):
@@ -886,13 +905,17 @@ class HFBackend(Backend):
         separate number, and a scorer that wants the conditional
         distribution divides by cand_mass itself.
 
-        One forward per prompt length (`_choice_forward`).  Rows of one
-        length need no padding and each reads one position, the last, so a
-        forward keeps rows x 1 x V logits (`logits_to_keep`,
-        `_kept_forward`).  One right-padded forward over B prompts of
-        distinct lengths would keep the union of their last positions, B x B
-        x V logits: 2 GB at B = 64 and V = 262k in bf16.  Rows of one length
-        have no pads, so `enc` reports right padding with none in it."""
+        Forwards by length (`_length_groups`): a right-padded forward keeps
+        the logits at the union of its rows' last positions
+        (`logits_to_keep`, `_kept_forward`), rows x L x V for L distinct
+        lengths.  One forward over B prompts of distinct lengths would keep
+        B x B x V: 2 GB at B = 64 and V = 262k in bf16.  A forward per
+        length keeps rows x 1 x V but runs B forwards of one row each when
+        the lengths are distinct, as real prompts' are.  Groups of at most
+        CHOICE_LENGTHS = 8 adjacent lengths bound the logits at rows x 8 x V
+        (270 MB at B = 64) and keep B / 8 rows per forward at worst.  Which
+        group a row falls in moves its numbers at rounding level only, as
+        the batch size does."""
 
         def prepare(r: Request) -> tuple[list[int], list[int]]:
             refuse_dropped(r.params, frozenset(), "HFBackend candidate scoring")
@@ -907,19 +930,17 @@ class HFBackend(Backend):
             return ids, cands
 
         out, prepared = self._prepared(reqs, prepare)
-        by_len: dict[int, list[tuple[int, list[int], list[int]]]] = {}
-        for i, (ids, cands) in prepared:
-            by_len.setdefault(len(ids), []).append((i, ids, cands))
-        for rows in by_len.values():
-            self._choice_forward(rows, reqs, out)
+        for group in _length_groups([(i, ids, cands)
+                                     for i, (ids, cands) in prepared]):
+            self._choice_forward(group, reqs, out)
         return filled(out)
 
     def _choice_forward(self, rows: Sequence[tuple[int, list[int], list[int]]],
                         reqs: Sequence[Request],
                         out: list[Response | None]) -> None:
-        """One forward over `rows` (request index, prompt ids, candidates),
-        all of one length, filling `out` at each request's index
-        (`_choice_batch`)."""
+        """One right-padded forward over `rows` (request index, prompt ids,
+        candidates), at most CHOICE_LENGTHS distinct lengths, filling `out`
+        at each request's index (`_choice_batch`)."""
         import torch
         model_in = self._right_padded([ids for _, ids, _ in rows])
         dev = model_in["input_ids"].device

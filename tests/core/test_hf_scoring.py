@@ -269,11 +269,14 @@ def test_a_type_error_inside_the_model_is_not_retried_without_keep():
     assert calls == [True]                      # once, and with keep
 
 
-def test_candidates_run_one_forward_per_prompt_length():
+def test_candidates_run_in_groups_of_at_most_eight_lengths():
     """B prompts of distinct lengths are not padded into one forward that
-    keeps the union of their last positions (B x B x V logits): each
-    length runs alone and keeps one position per row.  Prompts of one
-    length still share a forward."""
+    keeps the union of their last positions (B x B x V logits): the sorted
+    lengths are cut into runs of CHOICE_LENGTHS = 8, each one forward
+    keeping one position per length.  Ten lengths 2..11 given shuffled:
+    by hand, forwards over lengths 2..9 (8 rows, 8 positions) and 10..11
+    (2 rows, 2 positions).  Prompts of one length share a forward and keep
+    one position.  Each row reads what it reads alone, to rounding."""
     tok = CharTok(MERGES)
     kept = []
 
@@ -281,13 +284,19 @@ def test_candidates_run_one_forward_per_prompt_length():
         def forward(self, input_ids, attention_mask=None,
                     output_attentions=False, logits_to_keep=None):
             kept.append((input_ids.shape[0], len(logits_to_keep)))
-            return super().forward(input_ids, logits_to_keep=logits_to_keep)
+            return super().forward(input_ids, attention_mask=attention_mask,
+                                   logits_to_keep=logits_to_keep)
 
     be = HFBackend(Counting(len(tok.vocab)), tok, device="cpu")
     distinct = [choice(str(n), list(range(3, 3 + n)), [5, 6])
-                for n in (2, 3, 4, 5)]
-    assert all(r.ok for r in be.complete_batch(distinct))
-    assert kept == [(1, 1)] * 4
+                for n in (7, 2, 11, 4, 9, 3, 10, 5, 8, 6)]
+    out = be.complete_batch(distinct)
+    assert all(r.ok for r in out)
+    assert kept == [(8, 8), (2, 2)]
+    for req, r in zip(distinct, out, strict=True):
+        alone = be.complete_batch([req])[0]
+        assert r.meta["cand_logp"] == pytest.approx(alone.meta["cand_logp"],
+                                                    abs=1e-5)
     kept.clear()
     same = [choice(str(k), [3 + k, 4, 5], [6, 7]) for k in range(3)]
     assert all(r.ok for r in be.complete_batch(same))
