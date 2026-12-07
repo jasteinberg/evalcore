@@ -25,6 +25,7 @@ reference vector for residual reads, so the bound applies.
 
 from __future__ import annotations
 
+import inspect
 import math
 from typing import Any
 
@@ -372,6 +373,11 @@ def test_a23_a_raising_forward_leaves_the_slot_empty():
                 raise RuntimeError("device lost")
             return self.inner(**kw)
 
+        # the inner model's parameter names, which the backend reads (the
+        # cache's name differs between transformers 4 and 5)
+        forward.__signature__ = inspect.signature(  # type: ignore[attr-defined]
+            transformers.Qwen2ForCausalLM.forward)
+
     tok = CharTok()
     model = tiny_qwen(len(tok.vocab), n_layers=2, width=32)
     be = HFBackend(FailsOnce(model), tok, device="cpu", prefix_cache=True,
@@ -390,3 +396,22 @@ def test_a23_a_raising_forward_leaves_the_slot_empty():
         ref = model(torch.tensor([tok(text)["input_ids"]])).logits[0, -1]
     ref = ref.float().log_softmax(-1)
     assert_same(r.meta["cand_logp"], [float(ref[c]) for c in cands])
+
+
+def test_a_forward_that_does_not_name_its_cache_is_refused():
+    """Given a cache only through **kwargs, a forward could drop it unread
+    and compute the fed tail without its prefix: refused instead."""
+    class Hidden(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, input_ids, attention_mask=None, **kw):
+            return self.inner(input_ids=input_ids,
+                              attention_mask=attention_mask, **kw)
+
+    tok = CharTok()
+    be = HFBackend(Hidden(tiny_qwen(len(tok.vocab), n_layers=1, width=32)),
+                   tok, device="cpu", prefix_cache=True, prefix_slots=1)
+    with pytest.raises(Fatal, match="names neither"):
+        be.complete(user("0", "log: abc", candidates=[tok.index["x"]]))

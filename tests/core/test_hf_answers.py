@@ -167,32 +167,47 @@ def _cached_tokenizer(monkeypatch, name):
 
 
 NUMBERS = [str(n) for n in range(4, 17)]
+
+
+def transformers_version() -> str:
+    return pytest.importorskip("transformers").__version__
 SYSTEM_AND_USER = [{"role": "system", "content": "Answer with one number."},
                    {"role": "user", "content": "Pick a number from 4 to 16."}]
 
 # (checkpoint, chat_template_kwargs, whether 10..16 are written digit by
-# digit).  The digit splits are the tokenizers' documented pre-tokenisation:
-# single digits (Qwen, Mistral's SentencePiece and Tekken, Gemma) or runs
-# of up to three (Llama 3, OLMo 2's cl100k, Phi-4's o200k).
+# digit, the oldest transformers major that loads the tokenizer).  The
+# digit splits are the tokenizers' documented pre-tokenisation: single
+# digits (Qwen, Mistral's SentencePiece and Tekken, Gemma) or runs of up
+# to three (Llama 3, OLMo 2's cl100k, Phi-4's o200k).
 FAMILIES = [
-    ("Qwen/Qwen2.5-0.5B-Instruct", {}, True),
-    ("Qwen/Qwen3-4B", {"enable_thinking": False}, True),
-    ("meta-llama/Llama-3.1-8B-Instruct", {}, False),
-    ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"}, False),
-    ("allenai/OLMo-2-1124-7B-Instruct", {}, False),
-    ("microsoft/Phi-4-mini-instruct", {}, False),
-    ("mistralai/Mistral-7B-Instruct-v0.3", {}, True),
-    ("mistralai/Ministral-8B-Instruct-2410", {}, True),
-    ("google/gemma-3-1b-it", {}, True),
+    ("Qwen/Qwen2.5-0.5B-Instruct", {}, True, 4),
+    ("Qwen/Qwen3-4B", {"enable_thinking": False}, True, 4),
+    ("meta-llama/Llama-3.1-8B-Instruct", {}, False, 4),
+    ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"}, False,
+     4),
+    ("allenai/OLMo-2-1124-7B-Instruct", {}, False, 4),
+    ("microsoft/Phi-4-mini-instruct", {}, False, 4),
+    ("mistralai/Mistral-7B-Instruct-v0.3", {}, True, 4),
+    ("mistralai/Ministral-8B-Instruct-2410", {}, True, 4),
+    ("google/gemma-2-2b-it", {}, True, 4),
+    ("google/gemma-3-1b-it", {}, True, 4),
+    # thinking is off by default; the 12B prompt then ends in an empty
+    # thought channel, the E2B prompt at the model turn
+    ("google/gemma-4-E2B-it", {}, True, 5),
+    ("google/gemma-4-12B-it", {}, True, 5),
 ]
 
 
-@pytest.mark.parametrize("name, kw, split", FAMILIES,
+@pytest.mark.parametrize("name, kw, split, major", FAMILIES,
                          ids=[f[0].split("/")[1] for f in FAMILIES])
-def test_numbers_on_each_family(monkeypatch, name, kw, split):
+def test_numbers_on_each_family(monkeypatch, name, kw, split, major):
+    if int(transformers_version().split(".")[0]) < major:
+        pytest.skip(f"{name}'s tokenizer needs transformers >= {major}")
     tok = _cached_tokenizer(monkeypatch, name)
+    # Gemma 2's template has no system role (the next test)
+    messages = SYSTEM_AND_USER[1:] if "gemma-2" in name else SYSTEM_AND_USER
     be = HFBackend(None, tok, device="cpu", chat_template_kwargs=kw)
-    req = Request("u", SYSTEM_AND_USER, answers=NUMBERS)
+    req = Request("u", messages, answers=NUMBERS)
     assert be.refusal(req) is None
     p_ids, seqs = be._answer_ids(req)
     assert [len(s) for s in seqs] == [1] * 6 + [2 if split else 1] * 7

@@ -485,15 +485,16 @@ class HFBackend(Backend):
         Without prefix_cache: `model_in` unchanged, 0 reused.  With it (one
         unpadded row of ids x_0..x_{T-1}): n = the longest common prefix
         with any slot's ids, capped at T - 1 so the read position T - 1 is
-        always fed.  That slot's cache, cropped to n, is passed as
-        `past_key_values`.  The attention mask still covers all T positions,
-        and positions continue from n (the model derives them from the
-        cache length).  `feed_tail` feeds x_n..x_{T-1} only, for a plain
-        forward, while generate() takes the full ids and skips the cached part
-        itself.  The call fills the cache in place, so afterwards it is
-        cropped to T - 1 (dropping the read position, which a probe may
-        have patched, and any generated tokens) and stored.  The class
-        docstring says which slot it goes to.  If the call raises, nothing
+        always fed.  That slot's cache, cropped to n, is passed under the
+        name the model's forward takes (`_cache_kwarg`).  The attention
+        mask still covers all T positions, and positions continue from n
+        (the model derives them from the cache length).  `feed_tail` feeds
+        x_n..x_{T-1} only, for a plain forward, while generate() takes the
+        full ids and skips the cached part itself.  The call fills the
+        cache in place, so afterwards it is cropped to T - 1 (dropping the
+        read position, which a probe may have patched, and any generated
+        tokens) and stored.  The class docstring says which slot it goes
+        to.  If the call raises, nothing
         is stored, and a slot consumed by the call stays empty: a
         half-written cache is never reused."""
         if not self.prefix_cache:
@@ -528,7 +529,7 @@ class HFBackend(Backend):
                     cache = copy.deepcopy(stored[1])     # the source slot stays
                 _crop(cache, n)
                 self._touch(src)
-            fed = {**model_in, "past_key_values": cache}
+            fed = {**model_in, self._cache_kwarg(): cache}
             if feed_tail:
                 fed["input_ids"] = model_in["input_ids"][:, n:]
             yield fed, n, src
@@ -536,6 +537,24 @@ class HFBackend(Backend):
                 _crop(cache, len(ids) - 1)
                 self._slots[dst] = (ids[:-1], cache)
                 self._touch(dst)
+
+    def _cache_kwarg(self) -> str:
+        """The name under which the model takes a key/value cache:
+        `cache` where its forward names that parameter (transformers 5,
+        which deprecates `past_key_values` and removes it in 5.40 for
+        forward and 6.0 for generate), else `past_key_values` (4.x).  Read
+        from the signature, as `logits_to_keep` is, and used for generate()
+        too, which passes the cache on to forward.  A forward that names
+        neither is refused rather than given one through **kwargs."""
+        params = inspect.signature(self.model.forward).parameters
+        for name in ("cache", "past_key_values"):
+            if name in params:
+                return name
+        # a forward taking the cache only through **kwargs could drop it
+        # unread, and the fed tail would then be computed without its prefix
+        raise Fatal("prefix_cache needs a model whose forward names its "
+                    "key/value cache parameter (cache or past_key_values); "
+                    f"{type(self.model).__name__}.forward names neither")
 
     def _best_slot(self, ids: Sequence[int]) -> tuple[int | None, int]:
         """The slot sharing the longest token prefix with `ids` (ties: the
