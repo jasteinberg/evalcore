@@ -141,4 +141,5 @@ def test_a_probe_returning_the_wrong_count_fails_by_name():
     b = be(FunctionProbe(short))
     with pytest.raises(ValueError, match=r"FunctionProbe\(short\) returned 1 "
                        r"dicts for 2"):
-        b.complete_batch([choice(0, PROMPTS[0]), choice(1, PROMPTS[1])])
+        # one prompt twice: one length, so one forward for both requests
+        b.complete_batch([choice(0, PROMPTS[0]), choice(1, PROMPTS[0])])

@@ -267,3 +267,28 @@ def test_a_type_error_inside_the_model_is_not_retried_without_keep():
     with pytest.raises(TypeError, match="a bug inside the model"):
         be.complete_batch([choice("u", [3, 4, 5], [6, 7])])
     assert calls == [True]                      # once, and with keep
+
+
+def test_candidates_run_one_forward_per_prompt_length():
+    """B prompts of distinct lengths are not padded into one forward that
+    keeps the union of their last positions (B x B x V logits): each
+    length runs alone and keeps one position per row.  Prompts of one
+    length still share a forward."""
+    tok = CharTok(MERGES)
+    kept = []
+
+    class Counting(KeepLM):
+        def forward(self, input_ids, attention_mask=None,
+                    output_attentions=False, logits_to_keep=None):
+            kept.append((input_ids.shape[0], len(logits_to_keep)))
+            return super().forward(input_ids, logits_to_keep=logits_to_keep)
+
+    be = HFBackend(Counting(len(tok.vocab)), tok, device="cpu")
+    distinct = [choice(str(n), list(range(3, 3 + n)), [5, 6])
+                for n in (2, 3, 4, 5)]
+    assert all(r.ok for r in be.complete_batch(distinct))
+    assert kept == [(1, 1)] * 4
+    kept.clear()
+    same = [choice(str(k), [3 + k, 4, 5], [6, 7]) for k in range(3)]
+    assert all(r.ok for r in be.complete_batch(same))
+    assert kept == [(3, 1)]

@@ -828,11 +828,15 @@ class HFBackend(Backend):
 
         Probabilities are NOT renormalised over the set: leakage stays a
         separate number, and a scorer that wants the conditional
-        distribution divides by cand_mass itself.  Batches are right-padded,
-        and only each row's last position is materialised (`logits_to_keep`
-        with the row positions, `_kept_forward`), so a 1k-token prompt over a
-        150k vocabulary does not allocate full logits."""
-        import torch
+        distribution divides by cand_mass itself.
+
+        One forward per prompt length (`_choice_forward`).  Rows of one
+        length need no padding and each reads one position, the last, so a
+        forward keeps rows x 1 x V logits (`logits_to_keep`,
+        `_kept_forward`).  One right-padded forward over B prompts of
+        distinct lengths would keep the union of their last positions, B x B
+        x V logits: 2 GB at B = 64 and V = 262k in bf16.  Rows of one length
+        have no pads, so `enc` reports right padding with none in it."""
 
         def prepare(r: Request) -> tuple[list[int], list[int]]:
             refuse_dropped(r.params, frozenset(), "HFBackend candidate scoring")
@@ -847,9 +851,20 @@ class HFBackend(Backend):
             return ids, cands
 
         out, prepared = self._prepared(reqs, prepare)
-        if not prepared:
-            return filled(out)
-        rows = [(i, ids, cands) for i, (ids, cands) in prepared]
+        by_len: dict[int, list[tuple[int, list[int], list[int]]]] = {}
+        for i, (ids, cands) in prepared:
+            by_len.setdefault(len(ids), []).append((i, ids, cands))
+        for rows in by_len.values():
+            self._choice_forward(rows, reqs, out)
+        return filled(out)
+
+    def _choice_forward(self, rows: Sequence[tuple[int, list[int], list[int]]],
+                        reqs: Sequence[Request],
+                        out: list[Response | None]) -> None:
+        """One forward over `rows` (request index, prompt ids, candidates),
+        all of one length, filling `out` at each request's index
+        (`_choice_batch`)."""
+        import torch
         model_in = self._right_padded([ids for _, ids, _ in rows])
         dev = model_in["input_ids"].device
         last = [len(ids) - 1 for _, ids, _ in rows]
@@ -889,7 +904,6 @@ class HFBackend(Backend):
                 "n_prompt": len(rows[k][1]), "truncated": False,
                 "latency_s": dt / len(rows), "backend": "hf",
                 **self._reuse_meta(n_reused, slot)})
-        return filled(out)
 
     def _kept_forward(self, fed: Mapping[str, Any], keep: Sequence[int],
                       dev: Any) -> tuple[Any, dict[int, int]]:
