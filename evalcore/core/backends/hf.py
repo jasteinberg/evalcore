@@ -355,19 +355,38 @@ class HFBackend(Backend):
         if not self._templated():
             return None
         from jinja2 import TemplateError
+        prefix = self._open_prefix(req)
+        if prefix:
+            text = str(req.messages[-1].get("content", ""))
+            if text != text.rstrip():
+                return (f"the answer prefix {text!r} ends in whitespace, "
+                        f"which some chat templates keep and others strip: "
+                        f"end the prefix without it and put the space in "
+                        f"the answers (leading_space_forms)")
         try:
             ids = self._prompt(req)[1]
         except TemplateError as exc:
             return f"the chat template refuses these messages: {exc}"
+        except ValueError as exc:
+            if not prefix:
+                raise
+            # transformers cannot find the prefix in the rendered text: the
+            # template rewrote it (Qwen3 removes a <think> block)
+            return f"the chat template does not keep the answer prefix: {exc}"
+        return self._bos_refusal(ids)
+
+    def _bos_refusal(self, ids: Sequence[int]) -> str | None:
+        """Why a templated prompt's BOS is wrong, or None
+        (`_prompt_refusal`)."""
         bos = self.tok.bos_token_id
         if bos is None:
             return None
-        if ids[:2] == [bos, bos]:
+        if list(ids[:2]) == [bos, bos]:
             return "the rendered prompt begins with two BOS tokens"
         if self._adds_bos is None:
             self._adds_bos = list(self.tok("x", add_special_tokens=True)
                                   ["input_ids"])[:1] == [bos]
-        if self._adds_bos and ids[:1] != [bos]:
+        if self._adds_bos and list(ids[:1]) != [bos]:
             return ("the chat template writes no BOS, which the tokenizer "
                     "adds to plain text: the model would read a prompt "
                     "without the BOS it was trained with")
@@ -390,9 +409,17 @@ class HFBackend(Backend):
 
     def key_context(self, req: Request) -> dict[str, Any] | None:
         """A sampled request is drawn by the per-row sampler (class
-        docstring, "Sampling"), so its key says so.  Every other request
-        keeps the key it had."""
-        return {"sampler": "row-gumbel"} if self._sampled(req) else None
+        docstring, "Sampling"), and a request ending in an assistant message
+        is rendered as an open prefix (`_render`), so their keys say so.
+        Every other request keeps the key it had."""
+        ctx: dict[str, Any] = {}
+        if self._sampled(req):
+            ctx["sampler"] = "row-gumbel"
+        if self._open_prefix(req):
+            # rendered open since c92f900, closed before: the key says so,
+            # so a cache or sink filled before cannot serve it
+            ctx["assistant_prefix"] = "open"
+        return ctx or None
 
     @staticmethod
     def sample_seed(req: Request) -> int:
@@ -632,25 +659,34 @@ class HFBackend(Backend):
         text = self._render(req)
         return text, self._encode(text)
 
+    def _open_prefix(self, req: Request) -> bool:
+        """Whether `req` ends in an assistant message rendered as an open
+        answer prefix (`_render`)."""
+        return (self._templated() and bool(req.messages)
+                and req.messages[-1].get("role") == "assistant")
+
     def _render(self, req: Request) -> str:
         """The prompt as text.  Messages ending in an assistant message
-        are an answer prefix: the template opens the assistant turn, writes
-        the message and leaves the turn open (continue_final_message), so
-        the reply continues the prefix.  Rendered as a finished turn, the
-        prefix would be closed and a new, empty assistant turn opened after
-        it, and the model would answer after its own finished message.
-        Whitespace at the end of the prefix is dropped by the template
-        (transformers locates the message by its stripped text), so a space
-        between prefix and answer belongs to the answer's forms
-        (`leading_space_forms`)."""
+        are an answer prefix (`_open_prefix`): the template opens the
+        assistant turn, writes the message and leaves the turn open
+        (continue_final_message), so the reply continues the prefix.
+        Rendered as a finished turn, the prefix would be closed and a new,
+        empty assistant turn opened after it, and the model would answer
+        after its own finished message.
+
+        A prefix ending in whitespace is refused (`_prompt_refusal`): some
+        templates keep it (Qwen2.5, Qwen3) and others strip it (Llama 3,
+        Mistral, Gemma 3), so "Answer: " would be read differently by
+        family.  The space between prefix and answer belongs to the
+        answer's forms (`leading_space_forms`)."""
         if self._templated():
             msgs = [dict(m) for m in req.messages]
             # the call without a prefix is unchanged, so a request that ends
             # with a user turn renders as it always did
-            open_turn: dict[str, Any] = ({"add_generation_prompt": False,
-                          "continue_final_message": True}
-                         if msgs and msgs[-1].get("role") == "assistant"
-                         else {"add_generation_prompt": True})
+            open_turn: dict[str, Any] = (
+                {"add_generation_prompt": False,
+                 "continue_final_message": True}
+                if self._open_prefix(req) else {"add_generation_prompt": True})
             # tokenize=False returns the rendered string
             return cast(str, self.tok.apply_chat_template(
                 msgs, tokenize=False, **open_turn,

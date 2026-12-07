@@ -297,32 +297,44 @@ def read_jsonl(path: str | Path) -> tuple[list[Any], int]:
     return rows, bad
 
 
-def latest_rows(rows: Sequence[Any]) -> list[Any]:
-    """The last row of each unit_id, in the order those rows were written:
-    the rows `to_frame` keeps (a later row supersedes an earlier one, as a
-    re-score does).  Rows without a unit_id count as one unit, as pandas'
-    drop_duplicates counts them."""
-    last = {(r.get("unit_id") if isinstance(r, Mapping) else None): i
-            for i, r in enumerate(rows)}
-    return [rows[i] for i in sorted(last.values())]
+def latest_index(rows: Sequence[Any]) -> list[int]:
+    """The positions of the last row of each unit_id, in file order: the
+    rows `to_frame` keeps (a later row supersedes an earlier one, as a
+    re-score does), as drop_duplicates(subset="unit_id", keep="last")
+    keeps them.  A value that is not an object, or an object without a
+    unit_id, is not a row: refused (ValueError), never merged into one
+    unit."""
+    last: dict[Any, int] = {}
+    for i, r in enumerate(rows):
+        if not isinstance(r, Mapping) or "unit_id" not in r:
+            raise ValueError(f"line {i + 1} is not a row (an object with a "
+                             f"unit_id): {str(r)[:120]!r}")
+        last[r["unit_id"]] = i
+    return sorted(last.values())
+
+
+def kept_lines(path: str | Path) -> list[str]:
+    r"""The rows `to_frame` keeps from the sink at `path` (`latest_index`),
+    each as JSON with sorted keys, the lines sorted: a canonical form of
+    what an analysis reads, independent of the order the rows were written
+    in.  A sink is appended in the order its calls return, so with several
+    workers two runs of one job write the same rows in different orders.
+    The analyse step reads these lines (steps._AnalyseStep), and its key
+    holds their digest (`rows_digest`), so its output is a function of its
+    key.  Sorted keys rather than `spec.canonical`, which refuses the NaN a
+    row may hold.  Unreadable lines are left out, as `to_frame` leaves
+    them out."""
+    rows, _ = read_jsonl(path)
+    return sorted(json.dumps(rows[i], sort_keys=True, separators=(",", ":"))
+                  for i in latest_index(rows))
 
 
 def rows_digest(path: str | Path) -> str:
-    r"""The identity of what an analysis of the sink at `path` reads: the
-    rows `to_frame` keeps (`latest_rows`), as a set.
-
-    A sink is appended in the order its calls return, so with several
-    workers two runs of one job write the same rows in different orders,
-    and the file's sha256 differs.  The analysis reads the rows, not their
-    order: `to_frame` keeps each unit's last row, and the statistics group
-    by cluster label (stats._cluster_index sorts it).  This digest is
-    therefore of the sorted canonical JSON of the kept rows, so two sinks
-    holding the same kept rows have one digest whatever their order, and
-    two whose kept rows differ (a superseded row in another place) do not.
-    Unreadable lines are left out, as `to_frame` leaves them out."""
-    rows, _ = read_jsonl(path)
-    return digest(sorted(json.dumps(r, sort_keys=True, separators=(",", ":"))
-                         for r in latest_rows(rows)))
+    """The identity of the rows an analysis of the sink at `path` reads:
+    the digest of `kept_lines`.  Two sinks with the same kept rows have one
+    digest whatever their order, and two whose kept rows differ (a
+    superseded row in another place) do not."""
+    return digest(kept_lines(path))
 
 
 def _read_records(path: str | Path) -> list[dict]:
@@ -372,7 +384,10 @@ def to_frame(path: str | Path, drop_errors: bool = False) -> pd.DataFrame:
             f"resume", RuntimeWarning, stacklevel=2)
     if not rows:
         return pd.DataFrame()
-    df = pd.DataFrame(latest_rows(rows))
+    # every row's fields are columns, superseded rows' included, with the
+    # dtypes the whole file gives them: then the last row of each unit
+    kept = latest_index(rows)          # refuses a line that is not a row
+    df = pd.DataFrame(rows).iloc[kept].reset_index(drop=True)
     # rows written before `status` existed: derived from `error` alone, the
     # only distinction those rows recorded
     df["status"] = row_status(df)

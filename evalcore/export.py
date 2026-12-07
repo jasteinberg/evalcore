@@ -58,11 +58,11 @@ from typing import Any
 from .build import BUILD_JSON, CONFIGS, IN_BUILD_ENV, CodeSpec, rebuild
 from .config import input_files
 from .core.backends.http import API_KEY_ENV
-from .core.records import read_jsonl, utc_now, write_text_atomic
+from .core.records import read_jsonl, rows_digest, utc_now, write_text_atomic
 from .provenance import _git_env
 from .registry import ConfigError
 from .steps import FINISHED, STEPS_JSON, Store
-from .workspace import RESOLVED, current_configs
+from .workspace import RESOLVED, SINK, current_configs
 
 __all__ = ["check_release", "export"]
 
@@ -228,11 +228,9 @@ def export(exp_dirs: Sequence[Path], to: Path, store: Store,
                         found, bad = _request_keys(entry)
                         keys |= found
                         unreadable.update(bad)
-                # rows_hash only where the step recorded one (steps.Done)
                 rec["steps"].setdefault(config, {})[name] = {
                     **s, "output_hash": fin["output_hash"],
-                    **({"rows_hash": fin["rows_hash"]} if "rows_hash" in fin
-                       else {})}
+                    **_rows_hash(s["kind"], fin, entry)}
         record["experiments"][exp.name] = rec
     n_cached = 0
     if with_cache:
@@ -307,6 +305,20 @@ def check_release(export_dir: Path, code: Sequence[CodeSpec], work: Path,
     return problems
 
 
+def _rows_hash(kind: str, fin: Mapping[str, Any], entry: Path
+               ) -> dict[str, str]:
+    """The rows hash to record for a step (steps.Done): the one its entry
+    recorded; for an evalcore run finished before runs recorded one, the
+    rows hash of its sink, computed now and marked so; else none (the step
+    is compared by its output_hash)."""
+    if "rows_hash" in fin:
+        return {"rows_hash": fin["rows_hash"]}
+    if kind == "evalcore.run":
+        return {"rows_hash": rows_digest(entry / SINK),
+                "rows_hash_from": "export"}
+    return {}
+
+
 def _check_one(name: str, rec: Mapping[str, Any], exp: Path,
                code: Sequence[CodeSpec], store: Store, rerun: Sequence[str]
                ) -> list[str]:
@@ -358,7 +370,11 @@ def _check_one(name: str, rec: Mapping[str, Any], exp: Path,
                 # its calls return.  An export made before rows_hash was
                 # recorded is compared by bytes, as it was then.
                 field = "rows_hash" if "rows_hash" in s else "output_hash"
-                if fin[field] != s[field]:
+                if field not in fin:
+                    problems.append(f"{name}: {config}/{step} reran without "
+                                    f"a {field} (its step gives none), so "
+                                    f"it cannot be compared with the export")
+                elif fin[field] != s[field]:
                     problems.append(f"{name}: {config}/{step} reran to "
                                     f"another output ({field})")
     return problems

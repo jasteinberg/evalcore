@@ -95,10 +95,16 @@ class Request:
         if self.candidates is not None:
             key["cands"] = [int(i) for i in self.candidates]
         if self.answers is not None:
-            # a class of one form is keyed as the form, so a request of
-            # plain strings keeps the key it had before classes existed
-            key["answers"] = [f[0] if len(f) == 1 else list(f)
-                              for f in answer_forms(self.answers)]
+            if answers_problem(self.answers) is None:
+                # a class of one form is keyed as the form, so a request of
+                # plain strings keeps the key it had before classes existed
+                key["answers"] = [f[0] if len(f) == 1 else list(f)
+                                  for f in answer_forms(self.answers)]
+            else:
+                # refused by every backend (an error row, never a call), so
+                # the key only has to exist: planning keys every unit before
+                # any refusal is read, and one bad unit must not stop a run
+                key["answers"] = [str(a) for a in self.answers]
         return digest(key)
 
 

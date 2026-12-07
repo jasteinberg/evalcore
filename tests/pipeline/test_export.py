@@ -17,7 +17,7 @@ from support.gitrepos import commit, evalcore_repo, ws
 from evalcore.build import CodeSpec
 from evalcore.export import EXPORT_JSON, _leaks, check_release, export
 from evalcore.registry import ConfigError
-from evalcore.steps import Store
+from evalcore.steps import FINISHED, Store
 
 
 @pytest.fixture
@@ -49,10 +49,13 @@ def test_export_holds_the_text_inputs_and_outputs(ran, tmp_path):
         fin = json.loads((entry / "FINISHED.json").read_text())
         assert rec["experiments"]["e"]["steps"]["echo"][name]["output_hash"] \
             == fin["output_hash"]
-    # the analyse entry's links into the run entry still resolve
+    # the analyse entry's links into the run entry still resolve (its
+    # manifest), and its sink is its own file
     an = tmp_path / "out" / "store" / "steps" / store.entry(
         "evalcore.analyse", steps["echo"]["analyse"]["key"]).name
-    assert (an / "rows.jsonl").is_symlink() and (an / "rows.jsonl").exists()
+    man = an / "rows.jsonl.manifest.jsonl"
+    assert man.is_symlink() and man.exists()
+    assert (an / "rows.jsonl").is_file() and not (an / "rows.jsonl").is_symlink()
 
 
 def test_export_leaves_no_machine_path(ran, tmp_path):
@@ -234,3 +237,23 @@ def test_an_export_without_rows_hash_is_compared_by_bytes(ran, tmp_path):
     problems = check_release(tmp_path / "out", code, tmp_path / "w2",
                              rerun=["run"])
     assert len(problems) == 1 and "(output_hash)" in problems[0]
+
+
+def test_a_run_finished_before_rows_hash_gets_one_at_export(ran, tmp_path):
+    """A store entry finished before runs recorded a rows_hash (its
+    FINISHED.json has none): the export computes it from the entry's sink,
+    marks it so, and it is the hash the run recorded when it finished."""
+    _, store, exp = ran
+    export([exp], tmp_path / "a", store)
+    run = json.loads((tmp_path / "a" / EXPORT_JSON).read_text()
+                     )["experiments"]["e"]["steps"]["echo"]["run"]
+    fin_path = store.entry(run["kind"], run["key"]) / FINISHED
+    fin = json.loads(fin_path.read_text())
+    recorded = fin.pop("rows_hash")
+    fin_path.write_text(json.dumps(fin))
+    export([exp], tmp_path / "b", store)
+    old = json.loads((tmp_path / "b" / EXPORT_JSON).read_text()
+                     )["experiments"]["e"]["steps"]["echo"]["run"]
+    assert old["rows_hash"] == recorded
+    assert old["rows_hash_from"] == "export"
+    assert "rows_hash_from" not in run

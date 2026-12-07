@@ -353,7 +353,13 @@ def test_run_then_analyse_write_what_the_json_route_writes(tmp_path):
     run_dir = ws / "outputs" / "a" / "run"
     an_dir = ws / "outputs" / "a" / "analyse"
     assert not (run_dir / "rows.jsonl.analysis").exists()      # run: no analyses
-    assert (an_dir / "rows.jsonl").is_symlink()
+    # the analyse step's sink: the run's rows, each unit's last, as sorted
+    # JSON lines (checked by hand on the rows), not a link to the run's
+    sink = an_dir / "rows.jsonl"
+    assert not sink.is_symlink()
+    ran = [json.loads(x) for x in (run_dir / "rows.jsonl").read_text().splitlines()]
+    assert sink.read_text().splitlines() == sorted(
+        json.dumps(r, sort_keys=True, separators=(",", ":")) for r in ran)
 
     json_out = tmp_path / "j" / "r.jsonl"
     from_config({**cfg(), "out": str(json_out)}, base=ws).run()

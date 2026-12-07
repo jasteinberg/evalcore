@@ -39,8 +39,10 @@ evalcore's own steps (`ExperimentSteps`) are two:
                       run.json.  No analyses.
     evalcore.analyse  key = digest(resolved config, the run's rows hash:
                       its kept rows in any order, records.rows_digest).
-                      The entry links the run's sink files and holds the
-                      analysis CSVs and its own run.json.
+                      The entry holds those rows in canonical order
+                      (records.kept_lines) as its sink, links the files
+                      beside the run's sink, and holds the analysis CSVs
+                      and its own run.json.
 
 So editing an analysis reruns only the analysis, with no model calls, and
 two experiments with the same job but different analyses do not write
@@ -60,7 +62,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .core.records import rows_digest, utc_now, write_text_atomic
+from .core.records import kept_lines, rows_digest, utc_now, write_text_atomic
 from .core.spec import digest, file_sha256
 from .pipeline import Experiment
 from .provenance import checkout
@@ -526,8 +528,16 @@ class _AnalyseStep:
         own = {f"{SINK}.{n}" for n in ("analysis", "run.json", "config.json",
                                        "done", "repo.patch", "script.py")}
         for f in sorted(run_dir.iterdir()):
-            if f.name.startswith(SINK) and f.name not in own:
+            if (f.name.startswith(SINK) and f.name != SINK
+                    and f.name not in own):
                 link(out / f.name, f)
+        # the sink itself in canonical form: the rows to_frame keeps, in an
+        # order fixed by their content, so the analysis is a function of the
+        # rows hash in this step's key whatever order the run wrote them in
+        # (a float metric's within-cluster sums depend on the order)
+        write_text_atomic(out / SINK,
+                          "".join(line + "\n"
+                                  for line in kept_lines(run_dir / SINK)))
         exp = _point_at(self.owner.experiment(upstream), out / SINK)
         exp.calibrate = exp.dry_run = exp.execute = None
         exp.run()

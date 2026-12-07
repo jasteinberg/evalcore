@@ -677,3 +677,66 @@ def test_a_prefix_on_a_toy_template_is_continued():
     assert be._render(Request("u", [{"role": "user", "content": "q"},
                                     {"role": "assistant", "content": "a="}])
                       ) == "q\n\na="
+
+
+# --- review fixes: prefix key, refusals, malformed answers -----------------
+
+def test_a_prefix_moves_the_request_key_and_nothing_else_does(monkeypatch):
+    """request_key's definition (base.request_key): digest of the request's
+    cache_key, the backend identity and the repeat, plus a "context" only
+    when key_context is not None.  A request without a final assistant
+    message keys by that formula with no context; a prefixed one does not
+    (it was rendered closed before c92f900)."""
+    from evalcore.core.backends.base import request_key
+    from evalcore.core.spec import digest
+    tok = cached_tokenizer(monkeypatch, "Qwen/Qwen2.5-0.5B-Instruct")
+    be = HFBackend(None, tok)
+    plain = Request("u", PREFIXED[:1])
+    pref = Request("u", PREFIXED)
+    by_hand = {"request": plain.cache_key, "backend": be.identity(),
+               "repeat": 0}
+    assert request_key(plain, 0, be) == digest(by_hand)
+    assert request_key(pref, 0, be) != digest(
+        {**by_hand, "request": pref.cache_key})
+    assert be.key_context(pref) == {"assistant_prefix": "open"}
+    assert be.key_context(plain) is None
+
+
+@pytest.mark.parametrize("name, kw", [
+    ("Qwen/Qwen2.5-0.5B-Instruct", {}),
+    ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"})])
+def test_a_prefix_ending_in_whitespace_is_refused(monkeypatch, name, kw):
+    """Qwen keeps the space, Llama strips it: refused on both alike."""
+    tok = cached_tokenizer(monkeypatch, name)
+    be = HFBackend(None, tok, chat_template_kwargs=kw)
+    req = Request("u", [PREFIXED[0], {"role": "assistant",
+                                      "content": "Answer: "}],
+                  answers=["4", "5"])
+    assert "ends in whitespace" in be.refusal(req)
+    ok = Request("u", [PREFIXED[0], {"role": "assistant",
+                                     "content": "Answer:"}],
+                 answers=["4", "5"])
+    assert be.refusal(ok) is None
+
+
+def test_a_prefix_the_template_rewrites_is_refused_not_raised(monkeypatch):
+    """Qwen3 drops a <think> block from an assistant message, so
+    transformers cannot find the prefix: a refusal, not an exception."""
+    tok = cached_tokenizer(monkeypatch, "Qwen/Qwen3-4B")
+    be = HFBackend(None, tok, chat_template_kwargs={"enable_thinking": False})
+    req = Request("u", [PREFIXED[0], {"role": "assistant",
+                                      "content": "<think>hm</think>So"}])
+    assert "does not keep the answer prefix" in be.refusal(req)
+
+
+@pytest.mark.parametrize("answers", [[4, 5], ["4", None], [{"4"}, {"5"}]])
+def test_malformed_answers_key_and_become_an_error_row(answers):
+    """Planning keys every unit before reading refusals, so a malformed
+    answers list must still key; the backend then refuses it per row."""
+    tok = CharTok()
+    be = HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu")
+    req = user("u", "1 =", answers=answers)
+    assert isinstance(req.cache_key, str)
+    out = be.complete_batch([req, user("v", "1 =", answers=["1", "2"])])
+    assert not out[0].ok and out[0].error
+    assert out[1].ok
