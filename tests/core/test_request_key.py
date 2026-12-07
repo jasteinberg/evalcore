@@ -51,7 +51,7 @@ def test_request_fields_are_the_ones_the_cache_key_covers():
     cache_key is taught about it -- a field outside the key is a stale hit."""
     assert {f.name for f in dataclasses.fields(Request)} == {
         "unit_id", "messages", "params", "target", "tools", "input_ids",
-        "candidates", "repeat", "item_id"}
+        "candidates", "answers", "repeat", "item_id"}
     # `repeat` and `item_id` are the exceptions: request_key covers the
     # repeat (below) and the item through Backend.key_context, for a backend
     # whose output depends on it.  In cache_key they would move every

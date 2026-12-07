@@ -1,0 +1,319 @@
+"""The forced-choice read over answers of any length (Request.answers,
+HFBackend._answer_batch), with no download except tokenizers already
+cached.
+
+Expected values come from a probability table written by hand (the logits
+ARE the log probabilities, so P(answer) is a product read off the table),
+from the model run on each unpadded prefix separately, and from the
+teacher-forced target path, never from the read itself.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from evalcore import EchoBackend, FunctionProbe, HFBackend, Request
+from evalcore.core.backends.hf import _answer_rows
+
+torch = pytest.importorskip("torch")
+
+from support.toy_hf import CharTok, KeepLM, ToyLM, tiny_qwen, user  # noqa: E402
+
+# --- 1. a hand case --------------------------------------------------------
+
+P_AFTER_EQ = {"4": 0.2, "1": 0.5}           # p(. | "q=")
+P_AFTER_1 = {"0": 0.4, "1": 0.1}            # p(. | "q=1")
+
+
+class TableLM(torch.nn.Module):
+    """Next-token probabilities read from a table keyed on the last token:
+    P_AFTER_EQ after "=", P_AFTER_1 after "1", uniform elsewhere.  The
+    rest of each row's mass is spread evenly over the other tokens.  Logits
+    are log p, so softmax(logits) = p.  Records what each forward was fed."""
+
+    def __init__(self, tok: CharTok, keep: bool):
+        super().__init__()
+        v = len(tok.vocab)
+        self.keep, self.fed = keep, []
+        self.table = torch.full((v, v), 1.0 / v, dtype=torch.float64)
+        for prev, row in (("=", P_AFTER_EQ), ("1", P_AFTER_1)):
+            rest = (1 - sum(row.values())) / (v - len(row))
+            self.table[tok.index[prev]] = rest
+            for t, q in row.items():
+                self.table[tok.index[prev], tok.index[t]] = q
+        self.w = torch.nn.Parameter(torch.zeros(1))      # a device to report
+
+    def _logits(self, input_ids):
+        self.fed.append(input_ids.tolist())
+        return self.table[input_ids].log().float()
+
+    def forward(self, input_ids, attention_mask=None, output_attentions=False):
+        class Out:
+            logits = self._logits(input_ids)
+        return Out()
+
+
+class KeepTableLM(TableLM):
+    def forward(self, input_ids, attention_mask=None, output_attentions=False,
+                logits_to_keep=None):
+        z = self._logits(input_ids)
+
+        class Out:
+            logits = z if logits_to_keep is None else z[:, logits_to_keep]
+        return Out()
+
+
+@pytest.mark.parametrize("cls", [TableLM, KeepTableLM], ids=["full", "keep"])
+def test_hand_case(cls):
+    tok = CharTok()
+    model = cls(tok, keep=cls is KeepTableLM)
+    be = HFBackend(model, tok, device="cpu", answer_top_k=2)
+    r = be.complete_batch([user("u", "q=", answers=["4", "10", "11"])])[0]
+    assert r.ok, r.error
+    m = r.meta
+    assert m["answer_logp"] == pytest.approx(
+        [math.log(0.2), math.log(0.5 * 0.4), math.log(0.5 * 0.1)], abs=1e-6)
+    assert m["answer_mass"] == pytest.approx(0.45, abs=1e-6)
+    assert m["answer_leakage"] == pytest.approx(0.55, abs=1e-6)
+    assert m["answer_law"] == pytest.approx([4 / 9, 4 / 9, 1 / 9], abs=1e-6)
+    assert m["answer_complete"] is True
+    assert m["answer_tokens"] == [["4"], ["1", "0"], ["1", "1"]]
+    assert m["answer_ids"] == [[tok.index[c] for c in a]
+                               for a in ("4", "10", "11")]
+    # the prefix tree {(), ("1",)} has one maximal node: one row, "q=1"
+    assert m["answer_rows"] == 1
+    assert model.fed == [[[tok.index[c] for c in "q=1"]]]
+    # the two most probable first tokens: "1" (0.5) then "4" (0.2)
+    assert m["answer_top"]["tokens"] == ["1", "4"]
+    assert m["answer_top"]["logp"] == pytest.approx(
+        [math.log(0.5), math.log(0.2)], abs=1e-6)
+
+
+def test_rows_are_the_maximal_nodes_of_the_prefix_tree():
+    # single tokens: the prompt alone
+    assert _answer_rows([[4], [5], [6]]) == ([[]], [0, 0, 0])
+    # 4, 10, 11, 12: one row, prompt + "1"
+    assert _answer_rows([[4], [1, 0], [1, 1], [1, 2]]) == ([[1]], [0, 0, 0, 0])
+    # two branches of depth 3: one row each, and a single token rides on
+    # the first
+    rows, which = _answer_rows([[7], [1, 2, 3], [1, 2, 4], [5, 6, 8]])
+    assert sorted(rows) == [[1, 2], [5, 6]]
+    assert [rows[w] for w in which] == [rows[0], [1, 2], [1, 2], [5, 6]]
+
+
+# --- 2. agreement with unpadded prefixes and with teacher forcing ----------
+
+CASES = [("12 + 34 =", [" 46", " 47", " 5", " 3"]),
+         ("x =", [" y", " zy", " zz"]),
+         ("1 + 1 + 1 + 1 + 1 =", ["5", "12", "13", "4"])]
+
+
+@torch.no_grad()
+def unpadded_logp(model, tok, prompt, answer):
+    """log P(answer) from one unpadded forward per answer token."""
+    p_ids, ids = tok(prompt)["input_ids"], tok(prompt + answer)["input_ids"]
+    return sum(float(model(torch.tensor([ids[:t]])).logits[0, -1].double()
+                     .log_softmax(-1)[ids[t]])
+               for t in range(len(p_ids), len(ids)))
+
+
+@pytest.mark.parametrize("cls", [ToyLM, KeepLM], ids=["full", "keep"])
+def test_a_batch_agrees_with_unpadded_prefixes(cls):
+    tok = CharTok()
+    model = cls(len(tok.vocab))
+    be = HFBackend(model, tok, device="cpu")
+    out = be.complete_batch([user(str(k), p, answers=a)
+                             for k, (p, a) in enumerate(CASES)])
+    for (p, ans), r in zip(CASES, out, strict=True):
+        assert r.ok, r.error
+        ref = [unpadded_logp(model, tok, p, a) for a in ans]
+        # fp32 log-softmax against a float64 one: 1e-5
+        assert r.meta["answer_logp"] == pytest.approx(ref, abs=1e-5)
+        mass = sum(math.exp(v) for v in ref)
+        assert r.meta["answer_mass"] == pytest.approx(mass, abs=1e-5)
+        assert r.meta["answer_law"] == pytest.approx(
+            [math.exp(v) / mass for v in ref], abs=1e-5)
+
+
+def test_agrees_with_teacher_forcing_on_a_tiny_qwen():
+    pytest.importorskip("transformers")
+    tok = CharTok()
+    be = HFBackend(tiny_qwen(len(tok.vocab), n_layers=2, width=16), tok,
+                   device="cpu")
+    reads = be.complete_batch([user(str(k), p, answers=a)
+                               for k, (p, a) in enumerate(CASES)])
+    for (p, ans), r in zip(CASES, reads, strict=True):
+        assert r.ok, r.error
+        forced = be.complete_batch([user(a, p, target=a) for a in ans])
+        assert r.meta["answer_ids"] == [f.meta["target_ids"] for f in forced]
+        assert r.meta["answer_logp"] == pytest.approx(
+            [f.meta["sum_logp"] for f in forced], abs=1e-5)
+
+
+# --- 3. real tokenizers, if cached -----------------------------------------
+
+def _cached_tokenizer(monkeypatch, name):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    transformers = pytest.importorskip("transformers")
+    try:
+        return transformers.AutoTokenizer.from_pretrained(name)
+    except OSError:
+        pytest.skip(f"{name} tokenizer not cached")
+
+
+NUMBERS = [str(n) for n in range(4, 17)]
+
+
+@pytest.mark.parametrize("name", ["Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-4B"])
+def test_qwen_writes_10_to_16_as_1_and_a_digit(monkeypatch, name):
+    tok = _cached_tokenizer(monkeypatch, name)
+    be = HFBackend(None, tok, device="cpu")
+    _, seqs = be._answer_ids(user("u", "Pick a number from 4 to 16.",
+                                  answers=NUMBERS))
+    one = tok.convert_tokens_to_ids("1")
+    assert [len(s) for s in seqs] == [1] * 6 + [2] * 7
+    assert all(s[0] == one for s in seqs[6:])
+    assert [tok.decode(s) for s in seqs] == NUMBERS
+    assert _answer_rows(seqs)[0] == [[one]]          # one row: prompt + "1"
+
+
+def test_llama3_writes_each_number_as_one_token(monkeypatch):
+    tok = _cached_tokenizer(monkeypatch, "meta-llama/Llama-3.2-3B-Instruct")
+    be = HFBackend(None, tok, device="cpu")
+    _, seqs = be._answer_ids(user("u", "Pick a number from 4 to 16.",
+                                  answers=NUMBERS))
+    assert [len(s) for s in seqs] == [1] * 13
+    assert len({s[0] for s in seqs}) == 13
+    assert [tok.decode(s) for s in seqs] == NUMBERS
+    assert _answer_rows(seqs)[0] == [[]]             # one row: the prompt
+
+
+# --- 4. refusals -----------------------------------------------------------
+
+def _backend(**kw):
+    tok = CharTok(("ab",))
+    return HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu", **kw), tok
+
+
+@pytest.mark.parametrize("kw, needle", [
+    ({"answers": ["4"]}, "at least two"),
+    ({"answers": []}, "at least two"),
+    ({"answers": ["4", "4"]}, "repeats"),
+    ({"answers": ["4", ""]}, "non-empty string"),
+    ({"answers": ["4", "5"], "target": " 4"}, "combined with target"),
+    ({"answers": ["4", "5"], "candidates": [3, 4]}, "combined with candidates"),
+    ({"answers": ["4", "5"], "input_ids": [3, 4]}, "input_ids"),
+])
+def test_refused_before_any_call(kw, needle):
+    be, _ = _backend()
+    req = Request("u", [{"role": "user", "content": "1 ="}], {}, **kw)
+    assert needle in be.refusal(req)
+    r = be.complete_batch([req])[0]
+    assert not r.ok and needle in r.error
+
+
+def test_refused_per_request_without_failing_the_batch():
+    be, _ = _backend()
+    out = be.complete_batch([
+        user("prefix", "1 =", answers=["1", "10"]),
+        user("join", "xa", answers=["b", "c"]),        # "ab" spans the join
+        user("params", "1 =", {"temperature": 0.0}, answers=["1", "2"]),
+        user("ok", "1 =", answers=["1", "2"])])
+    assert "proper prefix" in out[0].error
+    assert "token boundary" in out[1].error
+    assert "temperature" in out[2].error
+    assert out[3].ok, out[3].error
+
+
+def test_an_answer_that_does_not_decode_back_is_refused():
+    class Lower(CharTok):
+        def encode_one(self, text, add_special_tokens=True):
+            return super().encode_one(text.lower(), add_special_tokens)
+
+    tok = Lower()
+    be = HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu")
+    r = be.complete_batch([user("u", "1 =", answers=["A", "b"])])[0]
+    assert not r.ok and "decodes back as 'a'" in r.error
+
+
+def test_refused_on_backends_and_settings_that_cannot_read_it():
+    req = user("u", "1 =", answers=["1", "2"])
+    assert "supports_answers is False" in EchoBackend().refusal(req)
+    tok = CharTok()
+    probed = HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu",
+                       probe=FunctionProbe(lambda out, enc, reqs: [{}]))
+    assert "probe" in probed.refusal(req)
+    assert "probe" in probed.complete_batch([req])[0].error
+    cached = HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu",
+                       prefix_cache=True, prefix_slots=1)
+    assert "prefix_cache" in cached.refusal(req)
+    assert "prefix_cache" in cached.complete_batch([req])[0].error
+
+
+# --- 5. keys and identity --------------------------------------------------
+
+MSGS = [{"role": "system", "content": "be terse"},
+        {"role": "user", "content": "2+2?"}]
+
+
+def test_keys_without_answers_are_those_of_the_previous_commit():
+    """Written out from e75b58c, before Request.answers existed."""
+    assert Request("u", MSGS, {"temperature": 0.0, "max_tokens": 8}
+                   ).cache_key == "0342c0d2be417d109a39d0b851dcf138"
+    assert Request("u", MSGS, {}, input_ids=[1, 2, 3], candidates=[5, 6]
+                   ).cache_key == "0f9c3cfbe55f1b1f2abd515950ac6971"
+    assert Request("u", MSGS, {}, target=" 4"
+                   ).cache_key == "cb49759fdb04ff1f93bd215b83db3ae0"
+
+
+def test_answers_move_the_key_and_their_order_matters():
+    keys = {Request("u", MSGS, {}).cache_key,
+            Request("u", MSGS, {}, answers=["4", "5"]).cache_key,
+            Request("u", MSGS, {}, answers=["5", "4"]).cache_key,
+            Request("u", MSGS, {}, answers=["4", " 5"]).cache_key}
+    assert len(keys) == 4
+
+
+def test_answer_top_k_enters_the_identity_only_when_set():
+    tok = CharTok()
+    plain = HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu")
+    top = HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu", answer_top_k=5)
+    assert "answer_top_k" not in plain.identity()
+    assert top.identity() == {**plain.identity(), "answer_top_k": 5}
+    with pytest.raises(ValueError, match="answer_top_k"):
+        HFBackend(None, tok, answer_top_k=0)
+    r = plain.complete_batch([user("u", "1 =", answers=["1", "2"])])[0]
+    assert "answer_top" not in r.meta
+
+
+# --- prompt_ids, routing ---------------------------------------------------
+
+def test_prompt_ids_are_what_the_forward_is_fed():
+    """Under the Llama arrangement (the template writes BOS): no doubled
+    BOS, and the ids equal the row a candidates read feeds."""
+    from support.toy_hf import Recorder
+    tok = CharTok(bos="^")
+    model = Recorder(len(tok.vocab))
+    be = HFBackend(model, tok, device="cpu")
+    req = user("u", "1 =", candidates=[3, 4])
+    be.complete_batch([req])
+    assert be.prompt_ids(req) == model.forward_ids[-1][0]
+    assert be.prompt_ids(req) == [tok.index[c] for c in "^1 ="]
+    assert be.prompt_ids(Request("v", [], {}, input_ids=[7, 8])) == [7, 8]
+
+
+def test_a_mixed_batch_is_split_by_kind():
+    be, tok = _backend()
+    out = be.complete_batch([
+        user("a", "1 =", answers=["1", "2"]),
+        user("c", "1 =", candidates=[tok.index["1"], tok.index["2"]]),
+        user("t", "1 =", target=" 1"),
+        user("a2", "2 =", answers=["3", "4"])])
+    assert [r.unit_id for r in out] == ["a", "c", "t", "a2"]
+    assert "answer_law" in out[0].meta and "answer_law" in out[3].meta
+    assert "cand_logp" in out[1].meta and "sum_logp" in out[2].meta
+    # the answers read and the candidates read agree on single tokens
+    assert out[0].meta["answer_logp"] == pytest.approx(
+        out[1].meta["cand_logp"], abs=1e-6)

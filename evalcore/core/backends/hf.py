@@ -4,6 +4,7 @@ teacher-forced scoring of a target continuation."""
 from __future__ import annotations
 
 import inspect
+import math
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -128,6 +129,7 @@ class HFBackend(Backend):
 
     name = "hf"
     supports_target = True
+    supports_answers = True
     # the decode params `_run_batch` passes to generate(), kept in step with it
     GENERATE_KEYS = frozenset({"max_tokens", "temperature",
                                "repetition_penalty"})
@@ -140,7 +142,8 @@ class HFBackend(Backend):
                  default_params: Mapping[str, Any] | None = None,
                  probe: Probe | None = None,
                  prefix_cache: bool = False,
-                 prefix_slots: int | None = None) -> None:
+                 prefix_slots: int | None = None,
+                 answer_top_k: int | None = None) -> None:
         if prefix_cache and prefix_slots is None:
             raise ValueError(
                 "prefix_cache=True needs prefix_slots (how many prompts' "
@@ -152,6 +155,13 @@ class HFBackend(Backend):
                 not isinstance(prefix_slots, int) or prefix_slots < 1):
             raise ValueError(f"prefix_slots must be an int >= 1, "
                              f"got {prefix_slots!r}")
+        if answer_top_k is not None and (
+                not isinstance(answer_top_k, int) or answer_top_k < 1):
+            raise ValueError(f"answer_top_k must be an int >= 1 or None, "
+                             f"got {answer_top_k!r}")
+        # how many of the most probable first reply tokens an answers read
+        # lists in meta["answer_top"] (None: not listed)
+        self.answer_top_k = answer_top_k
         self.model, self.tok = model, tokenizer
         self.probe, self.device = probe, device
         self.output_attentions, self.generate = output_attentions, generate
@@ -185,9 +195,29 @@ class HFBackend(Backend):
                 # present only when the flag is on, so it adds no key when
                 # off.  K comes with it, since K moves the split points
                 **({"prefix_cache": True, "prefix_slots": self.prefix_slots}
-                   if self.prefix_cache else {})}
+                   if self.prefix_cache else {}),
+                # present only when set, so it adds no key when unset: it
+                # changes what an answers read returns
+                **({"answer_top_k": self.answer_top_k}
+                   if self.answer_top_k is not None else {})}
 
     def refusal(self, req: Request) -> str | None:
+        if req.answers is not None:
+            if req.input_ids is not None:
+                return ("HFBackend reads answers tokenised jointly with the "
+                        "rendered prompt and checked at the join, as a target "
+                        "is, which input_ids cannot be. Give the prompt as "
+                        "messages")
+            if self.probe is not None:
+                return ("HFBackend with a probe does not read answers: the "
+                        "read can take several forward rows per request, and "
+                        "a probe returns one dict per request. Read answers "
+                        "with a backend without a probe")
+            if self.prefix_cache:
+                return ("HFBackend(prefix_cache=True) does not read answers: "
+                        "the read can take several forward rows per request, "
+                        "and prefix reuse feeds one. Read answers with a "
+                        "backend without prefix_cache")
         if self.prefix_cache and req.target is not None:
             return ("HFBackend(prefix_cache=True) does not teacher-force "
                     "targets. Score them with a backend without prefix_cache")
@@ -233,9 +263,9 @@ class HFBackend(Backend):
 
     def _sampled(self, req: Request) -> bool:
         """Whether `req` is a sampled generation: generate on, a plain
-        prompt (no target, no candidates) and temperature > 0."""
+        prompt (no target, no candidates, no answers) and temperature > 0."""
         if not self.generate or req.target is not None \
-                or req.candidates is not None:
+                or req.candidates is not None or req.answers is not None:
             return False
         p = merge_params(self.default_params, req.params)
         return bool(p.get("temperature", 0.0) > 0)
@@ -449,6 +479,22 @@ class HFBackend(Backend):
         return list(self.tok(text, add_special_tokens=not self._templated())
                     ["input_ids"])
 
+    def prompt_ids(self, req: Request) -> list[int]:
+        """The token ids this backend feeds as `req`'s prompt: `input_ids`
+        when given, else the rendered messages encoded (`_prompt`).  For a
+        caller that builds token-space prompts which must extend exactly the
+        prompt a rendered request reads (input_ids = prompt_ids(req) +
+        more)."""
+        if req.input_ids is not None:
+            return [int(i) for i in req.input_ids]
+        return self._prompt(req)[1]
+
+    def _prompt(self, req: Request) -> tuple[str, list[int]]:
+        """The rendered prompt and its token ids: the one rendering and
+        encoding every path uses."""
+        text = self._render(req)
+        return text, self._encode(text)
+
     def _render(self, req: Request) -> str:
         if self._templated():
             # tokenize=False returns the rendered string
@@ -464,11 +510,15 @@ class HFBackend(Backend):
         a grid that varies temperature or max_tokens contaminates every cell
         whose requests happen to land behind another cell's in a batch.
 
-        Requests with a `target` are teacher-force scored (`_score_batch`)
-        and requests with `candidates` get the restricted next-token
-        distribution (`_choice_batch`), whatever `generate` says.  A batch
-        mixing kinds is split by kind the same way."""
-        kinds = ["target" if r.target is not None
+        Requests with a `target` are teacher-force scored (`_score_batch`),
+        requests with `candidates` get the restricted next-token
+        distribution (`_choice_batch`) and requests with `answers` the
+        probability of each answer (`_answer_batch`), whatever `generate`
+        says.  A batch mixing kinds is split by kind the same way."""
+        # answers first: that path refuses answers combined with a target
+        # or candidates, which either other path would serve ignoring them
+        kinds = ["answers" if r.answers is not None
+                 else "target" if r.target is not None
                  else "choice" if r.candidates is not None else "plain"
                  for r in reqs]
         if self.prefix_cache:
@@ -483,6 +533,8 @@ class HFBackend(Backend):
             return self._score_batch(reqs)
         if kinds[0] == "choice":
             return self._choice_batch(reqs)
+        if kinds[0] == "answers":
+            return self._answer_batch(reqs)
         def prepare(r: Request) -> str | None:
             """The request's decode signature, which is its batch group.  A
             plain forward reads the logits once and does not sample, so on
@@ -517,20 +569,57 @@ class HFBackend(Backend):
         target starting with a space) always passes, because byte-level
         BPE merges never cross a space-led boundary of this kind, and the check
         is what makes that a guarantee instead of an assumption."""
-        prompt = self._render(req)
-        p_ids = self._encode(prompt)
+        prompt, p_ids = self._prompt(req)
         assert req.target is not None, "_target_ids needs a target"
-        ids = self._encode(prompt + req.target)
         if not p_ids:
             raise Fatal("teacher forcing needs a non-empty prompt: the first "
                         "target token is predicted from the token before it")
-        if ids[:len(p_ids)] != p_ids or len(ids) == len(p_ids):
+        return (p_ids + self._continuation_ids(prompt, p_ids, req.target,
+                                               "target"), len(p_ids))
+
+    def _continuation_ids(self, prompt: str, p_ids: Sequence[int], text: str,
+                          what: str) -> list[int]:
+        """The token ids of `text` after `prompt` (whose ids are `p_ids`):
+        prompt + text tokenised jointly, refused unless the joint ids begin
+        with the prompt's own and add at least one (_target_ids says why)."""
+        ids = self._encode(prompt + text)
+        if ids[:len(p_ids)] != list(p_ids) or len(ids) == len(p_ids):
             raise Fatal(
-                f"target {req.target!r} does not begin on a token boundary "
-                f"after the prompt: prompt + target tokenises across the "
+                f"{what} {text!r} does not begin on a token boundary "
+                f"after the prompt: prompt + {what} tokenises across the "
                 f"join.  Move the boundary (e.g. end the prompt before a "
-                f"space and start the target with it).")
-        return ids, len(p_ids)
+                f"space and start the {what} with it).")
+        return ids[len(p_ids):]
+
+    def _answer_ids(self, req: Request) -> tuple[list[int], list[list[int]]]:
+        """The prompt's token ids and each answer's, in the order given.
+
+        Each answer is tokenised jointly with the prompt and checked at the
+        join (`_continuation_ids`), the rule a target follows, so an
+        answer's ids are those a target of the same text is scored on.
+        Refused: an empty prompt, an answer whose ids do not decode back to
+        its text, and an answer whose ids are a proper prefix of another's
+        (its probability would include the longer one's, since stopping is
+        not read)."""
+        prompt, p_ids = self._prompt(req)
+        if not p_ids:
+            raise Fatal("an answers read needs a non-empty prompt")
+        seqs = []
+        for a in req.answers or ():
+            seq = self._continuation_ids(prompt, p_ids, a, "answer")
+            back = self.tok.decode(seq)
+            if back != a:
+                raise Fatal(f"answer {a!r} tokenises to {seq}, which decodes "
+                            f"back as {back!r}")
+            seqs.append(seq)
+        names = list(req.answers or ())
+        for i, s in enumerate(seqs):
+            for j, u in enumerate(seqs):
+                if i != j and len(s) < len(u) and u[:len(s)] == s:
+                    raise Fatal(f"answer {names[i]!r} {s} is a proper prefix "
+                                f"of answer {names[j]!r} {u}: P({names[i]!r}) "
+                                f"would include P({names[j]!r})")
+        return p_ids, seqs
 
     def _prepared(self, reqs: Sequence[Request],
                   prepare: Callable[[Request], Any]
@@ -577,13 +666,8 @@ class HFBackend(Backend):
         separate number, and a scorer that wants the conditional
         distribution divides by cand_mass itself.  Batches are right-padded,
         and only each row's last position is materialised (`logits_to_keep`
-        with the row positions), so a 1k-token prompt over a 150k vocabulary
-        does not allocate full logits.  Whether the forward takes
-        `logits_to_keep` is read from its signature, and only a named
-        parameter counts: a forward that accepts it through **kwargs and
-        ignores it would return full logits, read here at the wrong columns.
-        A forward without the parameter returns full logits.  Either way
-        the logits' length is checked against what was asked for."""
+        with the row positions, `_kept_forward`), so a 1k-token prompt over a
+        150k vocabulary does not allocate full logits."""
         import torch
 
         def prepare(r: Request) -> tuple[list[int], list[int]]:
@@ -593,8 +677,7 @@ class HFBackend(Backend):
                 raise Fatal("candidates is empty")
             if len(set(cands)) != len(cands):
                 raise Fatal("candidates contain duplicates")
-            ids = (list(r.input_ids) if r.input_ids is not None
-                   else self._encode(self._render(r)))
+            ids = self.prompt_ids(r)
             if not ids:
                 raise Fatal("empty prompt")
             return ids, cands
@@ -615,24 +698,9 @@ class HFBackend(Backend):
                                "n_prefix_reused": [n_reused] * len(rows)},
                               [reqs[i] for i, _, _ in rows]) as probed:
             # positions within what is fed: the uncached tail under reuse
-            keep = sorted({pos - n_reused for pos in last})
-            if "logits_to_keep" in inspect.signature(
-                    self.model.forward).parameters:
-                model_out = self.model(
-                    **fed, output_attentions=self.output_attentions,
-                    logits_to_keep=torch.tensor(keep, device=dev))
-                col = {pos + n_reused: j for j, pos in enumerate(keep)}
-                width = len(keep)
-            else:
-                model_out = self.model(**fed,
-                                       output_attentions=self.output_attentions)
-                col = {pos + n_reused: pos for pos in keep}
-                width = fed["input_ids"].shape[1]
-            if model_out.logits.shape[1] != width:
-                raise RuntimeError(
-                    f"the model returned logits at {model_out.logits.shape[1]} "
-                    f"positions, expected {width}: its forward does not "
-                    f"honour logits_to_keep as declared")
+            model_out, kept = self._kept_forward(
+                fed, sorted({pos - n_reused for pos in last}), dev)
+            col = {pos + n_reused: j for pos, j in kept.items()}
             probed.out = model_out
         dt = time.perf_counter() - t0
         extras = probed.extras
@@ -657,6 +725,141 @@ class HFBackend(Backend):
                 "n_prompt": len(rows[k][1]), "truncated": False,
                 "latency_s": dt / len(rows), "backend": "hf",
                 **self._reuse_meta(n_reused, slot)})
+        return filled(out)
+
+    def _kept_forward(self, fed: Mapping[str, Any], keep: Sequence[int],
+                      dev: Any) -> tuple[Any, dict[int, int]]:
+        """One forward over `fed` that materialises the logits at the
+        positions `keep` (of the fed sequence) only, and the logits column
+        of each kept position.
+
+        Whether the forward takes `logits_to_keep` is read from its
+        signature, and only a named parameter counts: a forward that accepts
+        it through **kwargs and ignores it would return full logits, read
+        here at the wrong columns.  A forward without the parameter returns
+        full logits.  Either way the logits' length is checked against what
+        was asked for."""
+        import torch
+        if "logits_to_keep" in inspect.signature(
+                self.model.forward).parameters:
+            model_out = self.model(
+                **fed, output_attentions=self.output_attentions,
+                logits_to_keep=torch.tensor(list(keep), device=dev))
+            col = {pos: j for j, pos in enumerate(keep)}
+            width = len(keep)
+        else:
+            model_out = self.model(**fed,
+                                   output_attentions=self.output_attentions)
+            col = {pos: pos for pos in keep}
+            width = fed["input_ids"].shape[1]
+        if model_out.logits.shape[1] != width:
+            raise RuntimeError(
+                f"the model returned logits at {model_out.logits.shape[1]} "
+                f"positions, expected {width}: its forward does not "
+                f"honour logits_to_keep as declared")
+        return model_out, col
+
+    def _answer_batch(self, reqs: Sequence[Request]) -> list[Response]:
+        r"""The probability of each of a request's `answers`.
+
+        Answer a is the token sequence t_1..t_m (`_answer_ids`).  With p
+        the softmax over the FULL vocabulary,
+
+            answer_logp[a] = log P(a) = sum_j log p(t_j | prompt, t_<j),
+            answer_mass    = sum_a P(a),     answer_leakage = 1 - answer_mass,
+            answer_law[a]  = P(a) / answer_mass.
+
+        P(a) is the probability that the reply, written token by token,
+        BEGINS with a's tokens.  Two things are outside it.  Stopping: "4"
+        counts whatever follows it, as a single-token candidates read does,
+        which is why an answer that is a proper prefix of another is refused.
+        Other tokenisations: only the one `_answer_ids` gives is read, so a
+        model that writes "10" as "1", "0" on a tokenizer that has a "10"
+        token puts that mass in the leakage.  answer_mass is reported with
+        every read because the law alone hides it: a model that puts 3 % on
+        the allowed answers and begins its reply otherwise still has a law
+        summing to 1.  answer_complete is True: every answer is read here
+        (a backend reading only some would set it False).
+
+        Forward rows.  The factor p(t_j | prompt, t_<j) is the logit at
+        position P - 1 + j of any sequence that begins with the prompt (P
+        tokens) followed by t_<j.  So a row prompt + a[:-1] serves every
+        factor of a, and a row prompt + n serves every answer whose a[:-1]
+        is a prefix of n.  The rows run are the maximal nodes
+        {a[:-1]} under the prefix order: the numbers 4..16 take one row on a
+        tokenizer that writes 10..16 as "1" and a digit (prompt + "1") and
+        one on a tokenizer with a token for each (the prompt).  All rows of
+        a batch are right-padded into one forward, keeping only the
+        positions read (`_kept_forward`).  The log-softmax is taken in fp32,
+        the sums and the normalisation in float64.
+
+        `answer_top` (with answer_top_k = k set on the backend) lists the k
+        most probable first reply tokens: ids, decoded tokens and log p."""
+        import torch
+
+        def prepare(r: Request) -> tuple[list[int], list[list[int]]]:
+            why = self.refusal(r)
+            if why is not None:
+                raise Fatal(why)
+            refuse_dropped(r.params, frozenset(), "HFBackend answers read")
+            return self._answer_ids(r)
+
+        out, prepared = self._prepared(reqs, prepare)
+        if not prepared:
+            return filled(out)
+        flat: list[list[int]] = []
+        # per request: (index, n_prompt, answer ids, each answer's flat row,
+        # the number of rows it took)
+        plan: list[tuple[int, int, list[list[int]], list[int], int]] = []
+        for i, (p_ids, seqs) in prepared:
+            nodes, which = _answer_rows(seqs)
+            first = len(flat)
+            flat.extend([*p_ids, *n] for n in nodes)
+            plan.append((i, len(p_ids), seqs, [first + w for w in which],
+                         len(nodes)))
+        reads = sorted({(f, n_p - 1 + j) for _, n_p, seqs, rows, _ in plan
+                        for s, f in zip(seqs, rows, strict=True)
+                        for j in range(len(s))})
+        model_in = self._right_padded(flat)
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            model_out, col = self._kept_forward(
+                model_in, sorted({pos for _, pos in reads}),
+                model_in["input_ids"].device)
+        dt = time.perf_counter() - t0
+        lsm = {(f, pos): model_out.logits[f, col[pos]].float().log_softmax(-1)
+               .cpu() for f, pos in reads}
+        for i, n_p, seqs, rows, n_rows in plan:
+            logp = [math.fsum(float(lsm[(f, n_p - 1 + j)][t])
+                              for j, t in enumerate(s))
+                    for s, f in zip(seqs, rows, strict=True)]
+            top = max(logp)
+            if top == -math.inf:
+                out[i] = Response(reqs[i].unit_id, error=(
+                    "fatal: every answer has probability 0"))
+                continue
+            w = [math.exp(v - top) for v in logp]
+            z = math.fsum(w)
+            mass = math.exp(top) * z
+            meta: dict[str, Any] = {
+                "answer_ids": seqs,
+                "answer_tokens": [[self.tok.decode([t]) for t in s]
+                                  for s in seqs],
+                "answer_logp": logp, "answer_mass": mass,
+                "answer_leakage": 1.0 - mass,
+                "answer_law": [x / z for x in w],
+                "answer_complete": True, "answer_rows": n_rows,
+                "n_prompt": n_p, "truncated": False,
+                "latency_s": dt / len(plan), "backend": "hf"}
+            if self.answer_top_k is not None:
+                first = lsm[(rows[0], n_p - 1)]
+                k = min(self.answer_top_k, first.shape[-1])
+                vals, ids = first.topk(k)
+                meta["answer_top"] = {
+                    "ids": ids.tolist(),
+                    "tokens": [self.tok.decode([t]) for t in ids.tolist()],
+                    "logp": vals.tolist()}
+            out[i] = Response(reqs[i].unit_id, text=None, meta=meta)
         return filled(out)
 
     def _reuse_meta(self, n_reused: int, slot: int | None) -> dict[str, Any]:
@@ -863,6 +1066,22 @@ def _by_group(reqs: Sequence[Request], keys: Sequence[Any],
         for j, resp in zip(idx, run([reqs[i] for i in idx]), strict=True):
             out[j] = resp
     return filled(out)
+
+
+def _answer_rows(seqs: Sequence[Sequence[int]]
+                 ) -> tuple[list[list[int]], list[int]]:
+    """The rows an answers read runs after the prompt, and the row of each
+    answer.  The rows are the maximal elements of {a[:-1]} under the
+    prefix order (HFBackend._answer_batch, "Forward rows"), longest first,
+    and an answer's row is the first that begins with its a[:-1]."""
+    nodes = sorted({tuple(s[:-1]) for s in seqs}, key=len, reverse=True)
+    rows: list[tuple[int, ...]] = []
+    for n in nodes:
+        if not any(r[:len(n)] == n for r in rows):
+            rows.append(n)
+    which = [next(k for k, r in enumerate(rows)
+                  if r[:len(s) - 1] == tuple(s[:-1])) for s in seqs]
+    return [list(r) for r in rows], which
 
 
 def _common_prefix(a: Sequence[int], b: Sequence[int]) -> int:

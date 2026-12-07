@@ -57,7 +57,11 @@ class Request:
     (for prompts built in token space, where text would not round-trip),
     and `candidates` asks for the next-token distribution restricted to a
     set of token ids.  These need a backend that reads logits
-    (`supports_target`, i.e. `HFBackend`).
+    (`supports_target`, i.e. `HFBackend`).  `answers` asks for the
+    probability of each of a set of allowed replies, each the text of the
+    reply's first tokens and of any length in tokens (a leading space is
+    part of the answer if wanted): a forced-choice read, which needs
+    `supports_answers` (HFBackend.complete_batch documents the read).
 
     `repeat` and `item_id` are the unit's repeat index and item, set by the
     runner, for a backend whose output depends on them (a sampled
@@ -73,6 +77,7 @@ class Request:
     tools: Sequence[Mapping[str, Any]] | None = None
     input_ids: Sequence[int] | None = None
     candidates: Sequence[int] | None = None
+    answers: Sequence[str] | None = None
     repeat: int = 0
     item_id: str | None = None
 
@@ -88,6 +93,8 @@ class Request:
             key["ids"] = [int(i) for i in self.input_ids]
         if self.candidates is not None:
             key["cands"] = [int(i) for i in self.candidates]
+        if self.answers is not None:
+            key["answers"] = [str(a) for a in self.answers]
         return digest(key)
 
 
@@ -193,6 +200,10 @@ class Backend:
     # Request.target by teacher forcing.  Anything else would ignore the
     # target and generate, and the row would look like a result.
     supports_target = False
+    # True only for backends that can read the probability of each of
+    # Request.answers (HFBackend).  Any other would generate a reply, and a
+    # row without the read would look like one.
+    supports_answers = False
     # True only for backends whose adapter can send Request.tools and
     # return the model's calls in meta["tool_calls"].
     supports_tools = False
@@ -242,6 +253,14 @@ class Backend:
         if req.tools and not self.supports_tools:
             return (f"{name} cannot send tools (supports_tools is False). "
                     f"Wrap a tool-capable backend in AgentBackend")
+        if req.answers is not None:
+            bad = _answers_refusal(req)
+            if bad is not None:
+                return bad
+            if not self.supports_answers:
+                return (f"{name} cannot read the probability of answers "
+                        f"(supports_answers is False). Use a backend that "
+                        f"reads logits, such as HFBackend")
         logit_only = [f for f, v in (("target", req.target),
                                      ("input_ids", req.input_ids),
                                      ("candidates", req.candidates))
@@ -260,6 +279,25 @@ class Backend:
 
     def close(self) -> None:
         pass
+
+
+def _answers_refusal(req: Request) -> str | None:
+    """Why `req.answers` is not a forced choice on any backend, or None:
+    combined with `target` or `candidates` (each asks for another read of
+    the same position), fewer than two answers, an answer that is not a
+    non-empty string, or a repeated answer."""
+    answers = list(req.answers or ())
+    other = [f for f, v in (("target", req.target),
+                            ("candidates", req.candidates)) if v is not None]
+    if other:
+        return f"answers cannot be combined with {', '.join(other)}"
+    if len(answers) < 2:
+        return f"answers has {len(answers)} entries: a choice needs at least two"
+    if not all(isinstance(a, str) and a for a in answers):
+        return f"every answer must be a non-empty string, got {answers!r}"
+    if len(set(answers)) != len(answers):
+        return f"answers contain repeats: {answers!r}"
+    return None
 
 
 def checkpoint(model: Any) -> dict[str, Any]:
