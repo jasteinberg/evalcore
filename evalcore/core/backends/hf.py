@@ -31,6 +31,7 @@ from .base import (
     checkpoint,
     decode_signature,
     filled,
+    flat_forms,
     merge_params,
     positive_int,
     refuse_dropped,
@@ -825,7 +826,7 @@ class HFBackend(Backend):
         if not p_ids:
             raise Fatal("an answers read needs a non-empty prompt")
         seqs = []
-        names = [f for c in answer_forms(req.answers or ()) for f in c]
+        names = flat_forms(answer_forms(req.answers or ()))
         for a in names:
             seq = self._continuation_ids(prompt, p_ids, a, "answer")
             back = "".join(self._pieces(p_ids, seq))

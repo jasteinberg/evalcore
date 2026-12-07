@@ -346,7 +346,7 @@ def answer_read(form_logp: Sequence[float | None],
                     else _logsumexp([float(v) for v in part if v is not None]))
     extra: dict[str, Any] = {}
     if any(n > 1 for n in sizes):
-        extra = {"answer_forms": [x for f in forms for x in f],
+        extra = {"answer_forms": flat_forms(forms),
                  "answer_class": [k for k, n in enumerate(sizes)
                                   for _ in range(n)],
                  "answer_form_logp": list(form_logp)}
@@ -415,6 +415,13 @@ def answer_forms(answers: Sequence[str | Sequence[str]]
     """Each answer as its class of forms: a string is a class of one.
     Assumes `answers_problem(answers)` is None."""
     return [(a,) if isinstance(a, str) else tuple(a) for a in answers]
+
+
+def flat_forms(classes: Sequence[tuple[str, ...]]) -> list[str]:
+    """Every form of `classes` (`answer_forms`), class by class: the order
+    in which a backend reads the forms and `answer_read` takes their log
+    probabilities."""
+    return [f for c in classes for f in c]
 
 
 def _answers_refusal(req: Request) -> str | None:

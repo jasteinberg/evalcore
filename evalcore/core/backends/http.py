@@ -24,6 +24,7 @@ from .base import (
     Transient,
     answer_forms,
     answer_read,
+    flat_forms,
     merge_params,
     positive_int,
     refuse_unread,
@@ -609,7 +610,7 @@ class HTTPBackend(Backend):
         top = content[0]["top_logprobs"]
         logp: list[float | None] = []
         forms = answer_forms(req.answers or ())
-        for a in (f for c in forms for f in c):
+        for a in flat_forms(forms):
             hits = [float(t["logprob"]) for t in top if t["token"] == a]
             if len(hits) > 1:
                 raise Fatal(f"{len(hits)} of the top tokens have the text of "
