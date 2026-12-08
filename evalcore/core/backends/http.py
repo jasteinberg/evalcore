@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -26,7 +27,10 @@ from .base import (
     answer_read,
     flat_forms,
     merge_params,
+    open_prefix,
+    open_prefix_problem,
     positive_int,
+    proper_prefix_problem,
     refuse_unread,
     require,
 )
@@ -647,7 +651,18 @@ class VLLMBackend(HTTPBackend):
 
     Greedy decoding is not bitwise reproducible across runs: vLLM batches
     concurrent requests together, and the kernels' reduction order depends
-    on the batch.  The cache makes the first response canonical."""
+    on the batch.  The cache makes the first response canonical.
+
+    An answer prefix.  Messages ending in an assistant message
+    (`open_prefix`) are sent with continue_final_message true and
+    add_generation_prompt false, so the server renders the final message
+    open and the reply continues it, as HFBackend renders it.  A prefix
+    ending in whitespace is refused (`open_prefix_problem`), and the
+    request's key says the prefix was open (`key_context`).
+
+    `prompt_answers=True` reads `Request.answers` exactly, from prompt log
+    probabilities (`_prompt_answers_call`), in place of the partial top-k
+    read of `answer_top_k`; the two are exclusive."""
 
     name = "vllm"
 
@@ -655,13 +670,29 @@ class VLLMBackend(HTTPBackend):
                  api_key: str | None = None, timeout: float = 120.0,
                  extra_headers: Mapping[str, str] | None = None,
                  default_params: Mapping[str, Any] | None = None,
-                 answer_top_k: int | None = None) -> None:
+                 answer_top_k: int | None = None,
+                 prompt_answers: bool = False) -> None:
+        if prompt_answers and answer_top_k is not None:
+            raise ValueError("prompt_answers reads every answer exactly, "
+                             "answer_top_k partially: give one")
         super().__init__("vllm", api_key=api_key, base_url=base_url,
                          timeout=timeout, extra_headers=extra_headers,
                          default_params=default_params,
                          answer_top_k=answer_top_k)
         self.revision = revision
+        self.prompt_answers = prompt_answers
+        self.supports_answers = prompt_answers or answer_top_k is not None
         self._served: list[dict[str, Any]] | None = None
+        chat = self.adapt
+
+        def adapt(model: str, messages: Sequence[Message],
+                  params: Mapping[str, Any],
+                  tools: Sequence[ToolSpec] | None = None
+                  ) -> tuple[str, JSONDict]:
+            path, body = chat(model, messages, params, tools)
+            return path, {**body, **_open_flags(messages)}
+
+        self.adapt = adapt
 
     def served(self) -> list[dict[str, Any]]:
         """The server's models (`GET /v1/models`), read once: name, the
@@ -689,10 +720,17 @@ class VLLMBackend(HTTPBackend):
 
     def identity(self) -> dict[str, Any]:
         return {**self._base_identity(), "served": self.served(),
-                "revision": self.revision, **self._answer_identity()}
+                "revision": self.revision, **self._answer_identity(),
+                **({"prompt_answers": True} if self.prompt_answers else {})}
+
+    def key_context(self, req: Request) -> dict[str, Any] | None:
+        """A request ending in an assistant message is sent as an open
+        prefix, so its key says so (as HFBackend's)."""
+        return ({"assistant_prefix": "open"} if open_prefix(req.messages)
+                else None)
 
     def refusal(self, req: Request) -> str | None:
-        base = super().refusal(req)
+        base = super().refusal(req) or open_prefix_problem(req.messages)
         if base is not None:
             return base
         model = merge_params(self.default_params, req.params).get("model")
@@ -700,6 +738,121 @@ class VLLMBackend(HTTPBackend):
         if model not in names:
             return f"model {model!r} is not served here (serving {names})"
         return None
+
+    def complete(self, req: Request) -> Response:
+        if req.answers is not None and self.prompt_answers:
+            return self._prompt_answers_call(req)
+        return super().complete(req)
+
+    def _prompt_answers_call(self, req: Request) -> Response:
+        r"""The forced-choice read of `req.answers` from the server's prompt
+        log probabilities: exact, over the full vocabulary, for answers of
+        any length, as HFBackend's read.
+
+        1. The prompt's token ids: POST /tokenize with the messages, the
+           server's own chat template (the open prefix as in `adapt`), no
+           special tokens beyond the template's.
+        2. The prompt's text: POST /detokenize of those ids.
+        3. Each form f (an answer given as a string is its one form): POST
+           /tokenize of text + f with no special tokens added.  Refused
+           unless those ids begin with the prompt's and add at least one
+           (f begins on a token boundary), and unless POST /detokenize of
+           them gives text + f back.  These are HFBackend's per-form
+           checks (`_form_ids`), on the server's tokenizer.  Refused also
+           when one form's ids are a proper prefix of another's
+           (`proper_prefix_problem`).
+        4. One POST /v1/completions with every prompt + f as token ids,
+           max_tokens 1 and prompt_logprobs 0: at each prompt position
+           vLLM returns the log probability of the token actually there
+           (and its rank).  Then
+
+               log P(f) = sum_j log p(f_j | prompt, f_<j)
+
+           over f's positions, and `answer_read` gives log P(a), the mass,
+           the leakage and the law.
+
+        Prompt log probabilities skip the sampling processors (vLLM's
+        logprobs_mode docs: raw and processed modes yield identical
+        prompt log probabilities), so they are log softmax of the model's
+        logits whatever the sampling params.  A server started with
+        --logprobs-mode raw_logits or processed_logits returns logits
+        instead: a positive value is refused as not a log probability, and
+        a server so started must not be used for this read, since a
+        negative logit passes that check.  The sampled token is not used.
+        Only `model` is read from the request params."""
+        model = require(merge_params(self.default_params, req.params),
+                        "model", self.flavour)
+        _, chat = self.adapt(model, req.messages, {}, None)
+        t0 = time.perf_counter()
+        tok, _ = self._post("/tokenize", {
+            "model": model, "messages": chat["messages"],
+            **_open_flags(req.messages), "add_special_tokens": False})
+        p_ids = [int(t) for t in tok["tokens"]]
+        if not p_ids:
+            raise Fatal("an answers read needs a non-empty prompt")
+        text = self._detokenize(model, p_ids)
+        names = flat_forms(answer_forms(req.answers or ()))
+        n = len(p_ids)
+        seqs = []
+        for f in names:
+            js, _ = self._post("/tokenize", {
+                "model": model, "prompt": text + f,
+                "add_special_tokens": False})
+            ids = [int(t) for t in js["tokens"]]
+            if ids[:n] != p_ids or len(ids) == n:
+                raise Fatal(f"answer {f!r} does not begin on a token boundary "
+                            f"after the prompt: prompt + answer tokenises "
+                            f"across the join")
+            back = self._detokenize(model, ids)
+            if back != text + f:
+                raise Fatal(f"answer {f!r} tokenises to {ids[n:]}, which "
+                            f"decodes back as {back[len(text):]!r}")
+            seqs.append(ids[n:])
+        problem = proper_prefix_problem(names, seqs)
+        if problem is not None:
+            raise Fatal(problem)
+        js, _ = self._post("/v1/completions", {
+            "model": model, "prompt": [p_ids + s for s in seqs],
+            "max_tokens": 1, "temperature": 1.0, "prompt_logprobs": 0})
+        choices = sorted(js["choices"], key=lambda c: c["index"])
+        if [c["index"] for c in choices] != list(range(len(seqs))):
+            raise Fatal(f"{len(choices)} choices for {len(seqs)} prompts")
+        logp: list[float | None] = []
+        for f, s, c in zip(names, seqs, choices, strict=True):
+            plp = c.get("prompt_logprobs")
+            if plp is None or len(plp) != n + len(s):
+                raise Fatal(f"answer {f!r}: no prompt log probabilities for "
+                            f"its {n + len(s)} prompt tokens")
+            terms = []
+            for j, t in enumerate(s):
+                entry = (plp[n + j] or {}).get(str(t))
+                if entry is None:
+                    raise Fatal(f"answer {f!r}: the server did not report "
+                                f"token {t} at position {n + j}")
+                lp = float(entry["logprob"])
+                if lp > 0:
+                    raise Fatal(f"answer {f!r}: prompt log probability {lp} "
+                                f"> 0 is a logit; start the server with the "
+                                f"default --logprobs-mode")
+                terms.append(lp)
+            logp.append(math.fsum(terms))
+        dt = time.perf_counter() - t0
+        return Response(req.unit_id, text=None, meta={
+            **answer_read(logp, answer_forms(req.answers or ())),
+            "answer_ids": seqs, "n_prompt": n, "truncated": False,
+            "latency_s": dt, "backend": self.flavour, "model": model})
+
+    def _detokenize(self, model: str, ids: Sequence[int]) -> str:
+        js, _ = self._post("/detokenize", {"model": model, "tokens": list(ids)})
+        return str(js["prompt"])
+
+
+def _open_flags(messages: Sequence[Message]) -> JSONDict:
+    """vLLM's chat-template flags: an open prefix (`open_prefix`) continues
+    the final message (continue_final_message, without the generation
+    prompt, which vLLM refuses together with it)."""
+    return ({"add_generation_prompt": False, "continue_final_message": True}
+            if open_prefix(messages) else {})
 
 
 def _raise_for_status(r: Any) -> None:

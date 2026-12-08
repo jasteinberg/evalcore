@@ -410,6 +410,49 @@ def answers_problem(answers: Any) -> str | None:
     return None
 
 
+def open_prefix(messages: Sequence[Message]) -> bool:
+    """Whether `messages` end in an assistant message with text and no tool
+    calls: an answer prefix, which a backend that renders it open
+    continues instead of answering after it."""
+    if not messages:
+        return False
+    last = messages[-1]
+    return (last.get("role") == "assistant" and not last.get("tool_calls")
+            and isinstance(last.get("content"), str))
+
+
+def open_prefix_problem(messages: Sequence[Message]) -> str | None:
+    """Why an open answer prefix cannot be rendered alike everywhere, or
+    None: it ends in whitespace, which some chat templates keep (Qwen2.5,
+    Qwen3) and others strip (Llama 3, Mistral, Gemma 3), so "Answer: "
+    would be read differently by family.  The space between prefix and
+    answer belongs to the answer's forms (`leading_space_forms`)."""
+    if not open_prefix(messages):
+        return None
+    text = str(messages[-1]["content"])
+    if text != text.rstrip():
+        return (f"the answer prefix {text!r} ends in whitespace, which some "
+                f"chat templates keep and others strip: end the prefix "
+                f"without it and put the space in the answers "
+                f"(leading_space_forms)")
+    return None
+
+
+def proper_prefix_problem(names: Sequence[str],
+                          seqs: Sequence[Sequence[int]]) -> str | None:
+    """Why the forms `names`, with token ids `seqs`, cannot be read
+    together, or None: one form's ids are a proper prefix of another's, so
+    P(the reply begins with the shorter) would include the longer
+    (stopping is not read)."""
+    for i, s in enumerate(seqs):
+        for j, u in enumerate(seqs):
+            if i != j and len(s) < len(u) and list(u[:len(s)]) == list(s):
+                return (f"answer {names[i]!r} {list(s)} is a proper prefix of "
+                        f"answer {names[j]!r} {list(u)}: P({names[i]!r}) would "
+                        f"include P({names[j]!r})")
+    return None
+
+
 def answer_forms(answers: Sequence[str | Sequence[str]]
                  ) -> list[tuple[str, ...]]:
     """Each answer as its class of forms: a string is a class of one.

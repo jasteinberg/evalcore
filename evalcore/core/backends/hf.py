@@ -33,7 +33,10 @@ from .base import (
     filled,
     flat_forms,
     merge_params,
+    open_prefix,
+    open_prefix_problem,
     positive_int,
+    proper_prefix_problem,
     refuse_dropped,
     require,
     unread_params,
@@ -376,13 +379,9 @@ class HFBackend(Backend):
             return None
         from jinja2 import TemplateError
         prefix = self._open_prefix(req)
-        if prefix:
-            text = str(req.messages[-1].get("content", ""))
-            if text != text.rstrip():
-                return (f"the answer prefix {text!r} ends in whitespace, "
-                        f"which some chat templates keep and others strip: "
-                        f"end the prefix without it and put the space in "
-                        f"the answers (leading_space_forms)")
+        problem = open_prefix_problem(req.messages) if prefix else None
+        if problem is not None:
+            return problem
         try:
             ids = self._prompt(req)[1]
         except TemplateError as exc:
@@ -686,8 +685,7 @@ class HFBackend(Backend):
     def _open_prefix(self, req: Request) -> bool:
         """Whether `req` ends in an assistant message rendered as an open
         answer prefix (`_render`)."""
-        return (self._templated() and bool(req.messages)
-                and req.messages[-1].get("role") == "assistant")
+        return self._templated() and open_prefix(req.messages)
 
     def _render(self, req: Request) -> str:
         """The prompt as text.  Messages ending in an assistant message
@@ -830,12 +828,9 @@ class HFBackend(Backend):
             raise Fatal("an answers read needs a non-empty prompt")
         names = flat_forms(answer_forms(req.answers or ()))
         seqs = [self._form_ids(prompt, p_ids, a) for a in names]
-        for i, s in enumerate(seqs):
-            for j, u in enumerate(seqs):
-                if i != j and len(s) < len(u) and u[:len(s)] == s:
-                    raise Fatal(f"answer {names[i]!r} {s} is a proper prefix "
-                                f"of answer {names[j]!r} {u}: P({names[i]!r}) "
-                                f"would include P({names[j]!r})")
+        problem = proper_prefix_problem(names, seqs)
+        if problem is not None:
+            raise Fatal(problem)
         return p_ids, seqs
 
     def _form_ids(self, prompt: str, p_ids: Sequence[int], form: str
