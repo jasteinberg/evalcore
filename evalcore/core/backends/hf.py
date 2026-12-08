@@ -285,11 +285,6 @@ class HFBackend(Backend):
                     "rendered prompt and checked at the join, as a target "
                     "is, which input_ids cannot be. Give the prompt as "
                     "messages")
-        if self.probe is not None:
-            return ("HFBackend with a probe does not read answers: the "
-                    "read can take several forward rows per request, and "
-                    "a probe returns one dict per request. Read answers "
-                    "with a backend without a probe")
         if self.prefix_cache:
             return ("HFBackend(prefix_cache=True) does not read answers: "
                     "the read can take several forward rows per request, "
@@ -489,8 +484,12 @@ class HFBackend(Backend):
                              so mask.sum(1) is the full prompt length
             padding_side     "left" for generation and plain forward,
                              "right" for candidates and targets
-            last             (candidates) per row, the final real position
-            n_prompt         (targets) per row, the number of prompt tokens
+            last             (candidates, answers) per row, the read
+                             position: the final real position for
+                             candidates, the last prompt token for answers
+            n_prompt         (targets, answers) per row, the number of
+                             prompt tokens (an answers row continues past
+                             the prompt with answer tokens)
             n_prefix_reused  per row, how many leading positions came from
                              a cached prefix and were NOT fed (0 without
                              prefix_cache, and on the target path)
@@ -1134,8 +1133,14 @@ class HFBackend(Backend):
         if not prepared:
             return filled(out)
         flat, plan, reads = _answer_plan(prepared)
+        row_req: dict[int, Request] = {}
+        row_n_prompt: dict[int, int] = {}
+        for i, p_ids, _, rows, _ in plan:
+            for f in rows:
+                row_req[f], row_n_prompt[f] = reqs[i], len(p_ids)
         t0 = time.perf_counter()
-        lsm = self._answer_logsoftmax(flat, reads)
+        lsm, row_extras = self._answer_logsoftmax(flat, reads, row_req,
+                                                  row_n_prompt)
         dt = time.perf_counter() - t0
         for i, p_ids, seqs, rows, n_rows in plan:
             n_p = len(p_ids)
@@ -1148,6 +1153,7 @@ class HFBackend(Backend):
                 out[i] = Response(reqs[i].unit_id, error=f"fatal: {exc}")
                 continue
             meta: dict[str, Any] = {
+                **row_extras[min(rows)],
                 **read, "answer_ids": seqs,
                 "answer_tokens": [self._pieces(p_ids, s) for s in seqs],
                 "answer_rows": n_rows,
@@ -1160,11 +1166,24 @@ class HFBackend(Backend):
         return filled(out)
 
     def _answer_logsoftmax(self, flat: Sequence[Sequence[int]],
-                           reads: Sequence[tuple[int, int]]
-                           ) -> dict[tuple[int, int], Any]:
+                           reads: Sequence[tuple[int, int]],
+                           row_req: Mapping[int, Request],
+                           row_n_prompt: Mapping[int, int]
+                           ) -> tuple[dict[tuple[int, int], Any],
+                                      dict[int, dict[str, Any]]]:
         """log softmax (fp32, on the CPU) at each (row, position) in
         `reads`, one forward per row length (`_answer_batch`, "One forward
-        per row length")."""
+        per row length"), and the probe's dict for each row.
+
+        With a probe, every forward of the read runs under it
+        (`_probing`), with one entry per row: the row's request (a request
+        with several rows appears once per row), `last` = `n_prompt` - 1,
+        the read position, which every row of a request holds with the
+        same prefix, and `n_prompt` = the prompt length (a row continues
+        past the prompt with answer tokens).  A patch at the read position
+        then enters every factor of every form.  The request keeps the
+        dict of its first row (`_answer_batch`): a capture at the read
+        position sees the same prefix in each row."""
         import torch
         needed: dict[int, set[int]] = {}
         for f, pos in reads:
@@ -1173,17 +1192,26 @@ class HFBackend(Backend):
         for f in sorted(needed):
             by_len.setdefault(len(flat[f]), []).append(f)
         out: dict[tuple[int, int], Any] = {}
+        extras: dict[int, dict[str, Any]] = {}
         for fs in by_len.values():
             model_in = self._right_padded([flat[f] for f in fs])  # no pads
-            with torch.no_grad():
+            n_prompt = [row_n_prompt[f] for f in fs]
+            with torch.no_grad(), \
+                    self._probing({**model_in, "padding_side": "right",
+                                   "last": [n - 1 for n in n_prompt],
+                                   "n_prompt": n_prompt,
+                                   "n_prefix_reused": [0] * len(fs)},
+                                  [row_req[f] for f in fs]) as probed:
                 model_out, col = self._kept_forward(
                     model_in, sorted(set().union(*(needed[f] for f in fs))),
                     model_in["input_ids"].device)
+                probed.out = model_out
             for k, f in enumerate(fs):
+                extras[f] = probed.extras[k]
                 for pos in needed[f]:
                     out[(f, pos)] = (model_out.logits[k, col[pos]].float()
                                      .log_softmax(-1).cpu())
-        return out
+        return out, extras
 
     def _answer_top(self, p_ids: Sequence[int], first: Any) -> dict[str, Any]:
         """The answer_top_k most probable first reply tokens, from the

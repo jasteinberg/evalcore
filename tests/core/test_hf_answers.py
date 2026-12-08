@@ -16,8 +16,8 @@ import pytest
 
 from evalcore import (
     EchoBackend,
-    FunctionProbe,
     HFBackend,
+    Probe,
     Request,
     leading_space_forms,
 )
@@ -375,10 +375,6 @@ def test_refused_on_backends_and_settings_that_cannot_read_it():
     req = user("u", "1 =", answers=["1", "2"])
     assert "supports_answers is False" in EchoBackend().refusal(req)
     tok = CharTok()
-    probed = HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu",
-                       probe=FunctionProbe(lambda out, enc, reqs: [{}]))
-    assert "probe" in probed.refusal(req)
-    assert "probe" in probed.complete_batch([req])[0].error
     cached = HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu",
                        prefix_cache=True, prefix_slots=1)
     assert "prefix_cache" in cached.refusal(req)
@@ -794,3 +790,110 @@ def test_boundary_forms_after_answer_colon_on_qwen():
                         {"role": "assistant", "content": "Answer:"}],
                   answers=[("A", " A"), ("B", " B")])
     assert be.boundary_forms(req) == [(" A",), (" B",)]
+
+
+# --- an answers read under a probe -------------------------------------------
+# CharTok writes one token per character, so the numbers 4..16 take two
+# rows per request: the prompt, and the prompt + "1".
+
+NUMBER_ANSWERS = [str(n) for n in range(4, 17)]
+LAYER = 0
+
+
+class AtRead(Probe):
+    """Reads layer LAYER's output at `last`, then, for a request with
+    params["patch"] = alpha, adds alpha * direction there."""
+
+    def __init__(self, width: int):
+        g = torch.Generator().manual_seed(2)
+        d = torch.randn(width, generator=g)
+        self.direction = d / d.norm()
+
+    def identity(self):
+        return {"probe": "AtRead", "layer": LAYER}
+
+    def hooks(self):
+        return {f"model.layers.{LAYER}": self._hook}
+
+    def start(self, enc, reqs):
+        self.last = list(enc["last"])
+        self.alpha = [r.params.get("patch", 0.0) for r in reqs]
+        self.read = [None] * len(reqs)
+
+    def _hook(self, name, module, args, out):
+        h = out[0] if isinstance(out, tuple) else out
+        for k, pos in enumerate(self.last):
+            self.read[k] = h[k, pos].detach().clone()
+            h[k, pos] += self.alpha[k] * self.direction
+        return out
+
+    def collect(self, out, enc, reqs):
+        return [{"resid_at_read": r.tolist()} for r in self.read]
+
+
+def _at_read_reference(model, ids, read_pos, alpha, direction):
+    """Layer LAYER's output at read_pos and the next-token log-softmax at
+    every position, from one unpadded forward over `ids`, patched by hand."""
+    seen = {}
+
+    def hook(module, args, out):
+        h = out[0] if isinstance(out, tuple) else out
+        seen["read"] = h[0, read_pos].detach().clone()
+        h[0, read_pos] += alpha * direction
+        return out
+
+    handle = model.model.layers[LAYER].register_forward_hook(hook)
+    try:
+        with torch.no_grad():
+            logits = model(torch.tensor([list(ids)])).logits[0]
+    finally:
+        handle.remove()
+    return seen["read"], logits.double().log_softmax(-1)
+
+
+def _probed_backend():
+    tok = CharTok()
+    model = tiny_qwen(len(tok.vocab), n_layers=2, width=32)
+    probe = AtRead(32)
+    return HFBackend(model, tok, device="cpu", probe=probe), model, tok, probe
+
+
+@pytest.mark.parametrize("alpha", [0.0, 3.0])
+def test_a_probe_reads_and_patches_the_read_position_of_every_row(alpha):
+    """Two requests of different prompt lengths, batched.  For each:
+    resid_at_read equals the unpatched layer output at the last prompt
+    token, and log P of every form equals teacher forcing over the
+    unpadded prompt + form with the same patch at that position (so the
+    patch enters the second digit's factor too)."""
+    be, model, tok, probe = _probed_backend()
+    reqs = [user(u, text, {"patch": alpha}, answers=NUMBER_ANSWERS)
+            for u, text in (("a", "12 + 34 ="), ("b", "1 + 1 + 1 + 1 ="))]
+    out = be.complete_batch(reqs)
+    for req, r in zip(reqs, out, strict=True):
+        assert r.ok, r.error
+        p_ids = be.prompt_ids(req)
+        n = len(p_ids)
+        read, _ = _at_read_reference(model, p_ids, n - 1, alpha,
+                                     probe.direction)
+        assert r.meta["resid_at_read"] == pytest.approx(read.tolist(),
+                                                        abs=TOL)
+        for a, got in zip(NUMBER_ANSWERS, r.meta["answer_logp"], strict=True):
+            ids = [*p_ids, *[tok.index[c] for c in a]]
+            _, lsm = _at_read_reference(model, ids, n - 1, alpha,
+                                        probe.direction)
+            want = sum(float(lsm[n - 1 + j, ids[n + j]])
+                       for j in range(len(a)))
+            assert got == pytest.approx(want, abs=TOL)
+
+
+def test_a_patch_moves_the_read():
+    """Control for the test above: the patch changes the read, so equality
+    under alpha = 3 is not equality with the unpatched read."""
+    be, _, _, _ = _probed_backend()
+    plain, patched = be.complete_batch([
+        user(u, "12 + 34 =", {"patch": a}, answers=NUMBER_ANSWERS)
+        for u, a in (("p", 0.0), ("q", 3.0))])
+    diff = max(abs(x - y) for x, y in zip(plain.meta["answer_logp"],
+                                          patched.meta["answer_logp"],
+                                          strict=True))
+    assert diff > 1e-3
