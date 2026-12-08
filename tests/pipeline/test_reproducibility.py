@@ -9,6 +9,7 @@ the digest of the dirty tree that ran."""
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -272,3 +273,73 @@ def test_a_path_added_after_startup_adds_no_distribution(tmp_path,
         distributions.cache_clear()
     assert "vendored-only-here" not in found
     assert found["numpy"] == importlib.metadata.version("numpy")
+
+
+# distributions() in a fresh child, so flags, PYTHONPATH and the working
+# directory are the test's.  Each expected version is set by hand in a
+# fake .dist-info.
+
+def _fake_dist(where: Path, name: str, version: str) -> Path:
+    info = where / f"{name}-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\n"
+                                   f"Version: {version}\n")
+    return where
+
+
+def _child_distributions(flags: list[str], pythonpath: str, cwd: Path
+                         ) -> dict[str, str]:
+    env = {**os.environ, "PYTHONPATH": pythonpath}
+    p = subprocess.run(
+        [sys.executable, *flags, "-c", "import json; from evalcore.provenance "
+         "import distributions; print(json.dumps(distributions()))"],
+        env=env, cwd=cwd, capture_output=True, text=True, check=True)
+    return json.loads(p.stdout)
+
+
+@pytest.mark.parametrize("flags", [["-E"], ["-I"]])
+def test_an_interpreter_ignoring_pythonpath_records_none_of_it(tmp_path,
+                                                               flags):
+    """Under -E or -I this process cannot import from PYTHONPATH, so the
+    distributions there are not recorded.  Control: without the flag the
+    same one is (1.5)."""
+    pp = str(_fake_dist(tmp_path / "pp", "only-on-pythonpath", "1.5"))
+    assert _child_distributions([], pp, tmp_path)["only-on-pythonpath"] == "1.5"
+    assert "only-on-pythonpath" not in _child_distributions(flags, pp, tmp_path)
+
+
+def test_an_empty_pythonpath_component_does_not_bring_back_the_cwd(tmp_path):
+    """An empty PYTHONPATH component is the working directory (the usual
+    result of `PYTHONPATH=$PYTHONPATH:/x` when it was unset).  The working
+    directory is excluded either way; the named directory is kept."""
+    cwd = _fake_dist(tmp_path / "cwd", "only-in-cwd", "2.0")
+    other = _fake_dist(tmp_path / "other", "only-in-other", "3.0")
+    found = _child_distributions([], os.pathsep + str(other), cwd)
+    assert "only-in-cwd" not in found and found["only-in-other"] == "3.0"
+
+
+def test_a_name_found_twice_takes_the_first_on_the_path(tmp_path):
+    """Two directories on PYTHONPATH hold the same name, in two spellings
+    that PEP 503 normalises to one: the first directory's version (1.0),
+    not the larger string (9.0), and one entry."""
+    a = _fake_dist(tmp_path / "a", "twice_named", "1.0")
+    b = _fake_dist(tmp_path / "b", "Twice-Named", "9.0")
+    found = _child_distributions([], os.pathsep.join([str(a), str(b)]), tmp_path)
+    assert found["twice_named"] == "1.0" and "Twice-Named" not in found
+
+
+def test_an_interpreter_that_fails_is_reported_with_its_stderr(tmp_path,
+                                                               monkeypatch):
+    from evalcore.provenance import distributions
+    bad = tmp_path / "python"
+    bad.write_text("#!/bin/sh\necho 'startup broke here' >&2\nexit 3\n")
+    os.chmod(bad, 0o755)
+    for exe, match in [(str(bad), r"exited 3[\s\S]*startup broke here"),
+                       ("", "sys.executable is empty")]:
+        monkeypatch.setattr(sys, "executable", exe)
+        distributions.cache_clear()
+        try:
+            with pytest.raises(RuntimeError, match=match):
+                distributions()
+        finally:
+            distributions.cache_clear()

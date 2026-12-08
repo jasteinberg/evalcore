@@ -11,6 +11,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -88,24 +89,65 @@ def checkout(pkg: Path = PACKAGE) -> dict[str, Any]:
         return {"commit": None, "dirty": None}
 
 
+_PATH_MARK = "evalcore-startup-path:"
+
+
+def _path_flags() -> list[str]:
+    """This interpreter's command-line flags that change its startup path:
+    -I (implies -E and -s), -E (PYTHONPATH ignored), -s (no user site),
+    -S (no site packages at all)."""
+    f = sys.flags
+    out = (["-I"] if f.isolated else
+           ["-E"] * bool(f.ignore_environment) + ["-s"] * bool(f.no_user_site))
+    return out + ["-S"] * bool(f.no_site)
+
+
+def startup_path() -> list[str]:
+    """The path a fresh `sys.executable` starts with, run with this
+    interpreter's path flags (_path_flags) in this environment, without
+    the working directory.  The working directory enters as '' (from
+    `-c`) or as its absolute path (an empty PYTHONPATH component); both
+    are dropped.  Raises RuntimeError, with the child's stderr, when the
+    interpreter cannot be run or does not report its path."""
+    if not sys.executable:
+        raise RuntimeError("sys.executable is empty (an embedded "
+                           "interpreter?), so no fresh interpreter can be run")
+    cmd = [sys.executable, *_path_flags(), "-c",
+           f"import json, sys; print({_PATH_MARK!r} + json.dumps(sys.path))"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"{cmd} could not run: {e}") from e
+    # a .pth file or sitecustomize may print too: read the marked line
+    marked = [ln[len(_PATH_MARK):] for ln in p.stdout.splitlines()
+              if ln.startswith(_PATH_MARK)]
+    if p.returncode != 0 or len(marked) != 1:
+        raise RuntimeError(f"{cmd} exited {p.returncode} without reporting "
+                           f"its path; stderr:\n{p.stderr[-2000:]}")
+    cwd = os.path.realpath(os.getcwd())
+    return [e for e in json.loads(marked[0])
+            if e and os.path.realpath(e) != cwd]
+
+
 @functools.cache
 def distributions() -> dict[str, str]:
     """Every installed distribution's version (fixed for a process).
 
-    "Installed" means found on the path a fresh `sys.executable` starts
-    with, in this environment (PYTHONPATH included, the working directory
-    excluded), and not on this process's `sys.path`: an import can extend
+    "Installed" means found on startup_path(), the path a fresh interpreter
+    starts with, and not on this process's `sys.path`: an import can extend
     `sys.path` (`import ray` adds its vendored thirdparty_files, which hold
     psutil and colorama), so this process's list would depend on what it
-    had imported before the first call."""
-    p = subprocess.run(
-        [sys.executable, "-c", "import json, sys; print(json.dumps(sys.path))"],
-        capture_output=True, text=True, timeout=60, check=True)
-    # '' is the working directory, which `-c` puts first
-    path: list[str] = [e for e in json.loads(p.stdout) if e]
-    return dict(sorted((d.metadata["Name"], d.version)
-                       for d in importlib.metadata.distributions(path=path)
-                       if d.metadata["Name"]))
+    had imported before the first call.  A name found twice (compared as
+    PEP 503 normalises it) takes the first on the path, which is the one
+    `importlib.metadata.version` reports."""
+    first: dict[str, tuple[str, str]] = {}
+    for d in importlib.metadata.distributions(path=startup_path()):
+        name = d.metadata["Name"]
+        if name:
+            first.setdefault(re.sub(r"[-_.]+", "-", name).lower(),
+                             (name, d.version))
+    return dict(sorted(first.values()))
 
 
 def provenance(pkg: Path = PACKAGE) -> dict[str, Any]:

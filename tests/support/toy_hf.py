@@ -208,22 +208,44 @@ def hub_downloads() -> bool:
     return value == "1"
 
 
+def _causes(e: BaseException) -> list[BaseException]:
+    """`e` and the exceptions it was raised from or during, outermost
+    first."""
+    out: list[BaseException] = []
+    cur: BaseException | None = e
+    while cur is not None and cur not in out:
+        out.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return out
+
+
 def hub_tokenizer(name: str):
     """A Hugging Face tokenizer at its pinned revision (TOKENIZER_REVISIONS,
     a KeyError for a repository not pinned there), from the local cache,
-    or downloaded when hub_downloads().  Skip where it cannot be had: not
-    cached with downloads off, or a gated repository without a token."""
+    or downloaded when hub_downloads().
+
+    Skips for two causes only: a gated repository (no token), and, with
+    downloads off, a revision not in the cache.  With downloads on, every
+    other failure raises, a network failure included (the Hub reports it
+    as the same not-in-cache error), so an outage fails CI and does not
+    turn the family tests into skips."""
     import pytest
     transformers = pytest.importorskip("transformers")
+    from huggingface_hub.errors import GatedRepoError, LocalEntryNotFoundError
     revision = TOKENIZER_REVISIONS[name]
     downloads = hub_downloads()
     try:
         return transformers.AutoTokenizer.from_pretrained(
             name, revision=revision, local_files_only=not downloads)
     except OSError as e:
-        how = "cache or Hub" if downloads else f"cache ({HUB_DOWNLOADS_ENV}=0)"
-        pytest.skip(f"{name}@{revision[:12]} not in the {how}: "
-                    f"{str(e).splitlines()[0]}")
+        causes = _causes(e)
+        if any(isinstance(c, GatedRepoError) for c in causes):
+            pytest.skip(f"{name}: gated repository, no token")
+        if not downloads and any(isinstance(c, LocalEntryNotFoundError)
+                                 for c in causes):
+            pytest.skip(f"{name}@{revision[:12]} not in the cache "
+                        f"({HUB_DOWNLOADS_ENV}=1 downloads it)")
+        raise
 
 
 def tiny_qwen(vocab: int, n_layers: int, width: int) -> torch.nn.Module:

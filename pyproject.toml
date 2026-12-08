@@ -21,7 +21,7 @@ dependencies = ["numpy", "pandas", "scipy", "matplotlib"]
 [project.optional-dependencies]
 http = ["httpx"]
 # floor = the oldest transformers CI tests (the "full" job's matrix); no cap
-hf = ["torch", "transformers>=4.57"]
+hf = ["torch", "transformers>=4.57", "jinja2"]
 retrieval = ["faiss-cpu"]
 ray = ["ray"]
 dev = ["pytest", "ruff", "mypy"]
@@ -80,7 +80,7 @@ ignore_missing_imports = true
 follow_imports = "skip"
 
 [[tool.mypy.overrides]]
-# typed, but installed only with the hf extra (torch requires it):
+# typed, but installed only with the hf extra:
 # absent where mypy runs on the core alone
 module = ["jinja2", "jinja2.*"]
 ignore_missing_imports = true

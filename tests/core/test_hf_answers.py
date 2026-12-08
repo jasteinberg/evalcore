@@ -743,3 +743,4 @@ def test_malformed_answers_key_and_become_an_error_row(answers):
     assert isinstance(req.cache_key, str)
     out = be.complete_batch([req, user("v", "1 =", answers=["1", "2"])])
     assert not out[0].ok and out[0].error
+    assert out[1].ok
