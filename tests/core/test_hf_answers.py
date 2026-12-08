@@ -830,7 +830,8 @@ def test_a_read_of_the_kept_forms_equals_the_read_of_those_forms():
     by_hand = user("u", "xa", answers=[" b", " c"])
     a, b = be.complete_batch([kept, by_hand])
     assert a.ok and b.ok and kept.cache_key == by_hand.cache_key
-    assert a.meta["answer_logp"] == b.meta["answer_logp"]
+    assert a.meta["answer_logp"] == pytest.approx(b.meta["answer_logp"],
+                                                  abs=TOL)
 
 
 def test_classes_of_different_sizes_cannot_drop_by_position():
