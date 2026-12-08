@@ -63,8 +63,12 @@ def wrapped_forms(answers: Sequence[str], wrappers: Sequence[str]
 def _spaced_forms(who: str, answers: Sequence[str], marks: Sequence[str]
                   ) -> list[tuple[str, ...]]:
     """For each answer a: a, " " + a, then w + a and " " + w + a for each
-    mark w.  Refuses an answer that is not a non-empty string without
-    leading whitespace."""
+    mark w.  Refuses a string as `answers` (it would be read as its
+    characters, as `answers_problem` refuses), and an answer that is not a
+    non-empty string without leading whitespace."""
+    if isinstance(answers, (str, bytes)):
+        raise ValueError(f"{who} takes a sequence of answers, got the string "
+                         f"{answers!r}, which would be read as its characters")
     out: list[tuple[str, ...]] = []
     for a in answers:
         if not isinstance(a, str) or not a or a[0].isspace():

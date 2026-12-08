@@ -25,6 +25,7 @@ from .base import (
     Transient,
     answer_forms,
     answer_read,
+    bos_problem,
     flat_forms,
     merge_params,
     open_prefix,
@@ -683,6 +684,7 @@ class VLLMBackend(HTTPBackend):
         self.prompt_answers = prompt_answers
         self.supports_answers = prompt_answers or answer_top_k is not None
         self._served: list[dict[str, Any]] | None = None
+        self._bos: dict[str, int | None] = {}
         chat = self.adapt
 
         def adapt(model: str, messages: Sequence[Message],
@@ -771,15 +773,26 @@ class VLLMBackend(HTTPBackend):
            over f's positions, and `answer_read` gives log P(a), the mass,
            the leakage and the law.
 
+        The prompt's BOS is checked as HFBackend checks it (`bos_problem`),
+        with the BOS learnt from the tokenizer (`_added_bos`): a tokenizer
+        that adds none to plain text has no BOS to check.
+
         Prompt log probabilities skip the sampling processors (vLLM's
         logprobs_mode docs: raw and processed modes yield identical
         prompt log probabilities), so they are log softmax of the model's
         logits whatever the sampling params.  A server started with
         --logprobs-mode raw_logits or processed_logits returns logits
-        instead: a positive value is refused as not a log probability, and
-        a server so started must not be used for this read, since a
-        negative logit passes that check.  The sampled token is not used.
-        Only `model` is read from the request params."""
+        instead.  The same call asks for the generated token's top
+        log probabilities, and the read is refused unless they sum to at
+        most 1 (`_check_log_probabilities`), and unless every answer
+        token's value is at most 0.  The sampled token is not used.  Only
+        `model` is read from the request params.
+
+        Cost.  Per request: two /tokenize calls once per model (the BOS),
+        then 2 + 2F calls for F forms, in series, and F prompts in the
+        completions call, each prefilled in full.  HFBackend runs one row
+        per maximal node of the forms' prefix tree instead.  Measure the
+        time per request before a large sweep."""
         model = require(merge_params(self.default_params, req.params),
                         "model", self.flavour)
         _, chat = self.adapt(model, req.messages, {}, None)
@@ -790,6 +803,10 @@ class VLLMBackend(HTTPBackend):
         p_ids = [int(t) for t in tok["tokens"]]
         if not p_ids:
             raise Fatal("an answers read needs a non-empty prompt")
+        bos = self._added_bos(model)
+        problem = bos_problem(p_ids, bos, bos is not None)
+        if problem is not None:
+            raise Fatal(problem)
         text = self._detokenize(model, p_ids)
         names = flat_forms(answer_forms(req.answers or ()))
         n = len(p_ids)
@@ -813,12 +830,14 @@ class VLLMBackend(HTTPBackend):
             raise Fatal(problem)
         js, _ = self._post("/v1/completions", {
             "model": model, "prompt": [p_ids + s for s in seqs],
-            "max_tokens": 1, "temperature": 1.0, "prompt_logprobs": 0})
+            "max_tokens": 1, "temperature": 1.0, "prompt_logprobs": 0,
+            "logprobs": LOGPROB_CHECK_K})
         choices = sorted(js["choices"], key=lambda c: c["index"])
         if [c["index"] for c in choices] != list(range(len(seqs))):
             raise Fatal(f"{len(choices)} choices for {len(seqs)} prompts")
         logp: list[float | None] = []
         for f, s, c in zip(names, seqs, choices, strict=True):
+            _check_log_probabilities(f, c)
             plp = c.get("prompt_logprobs")
             if plp is None or len(plp) != n + len(s):
                 raise Fatal(f"answer {f!r}: no prompt log probabilities for "
@@ -842,9 +861,58 @@ class VLLMBackend(HTTPBackend):
             "answer_ids": seqs, "n_prompt": n, "truncated": False,
             "latency_s": dt, "backend": self.flavour, "model": model})
 
+    def _added_bos(self, model: str) -> int | None:
+        """The token the server's tokenizer adds before plain text (its
+        BOS), or None when it adds none: /tokenize of "x" with and without
+        special tokens, read once per model."""
+        with self._client_lock:
+            if model in self._bos:
+                return self._bos[model]
+        ids = {}
+        for special in (True, False):
+            js, _ = self._post("/tokenize", {"model": model, "prompt": "x",
+                                             "add_special_tokens": special})
+            ids[special] = [int(t) for t in js["tokens"]]
+        added = ids[True][:len(ids[True]) - len(ids[False])]
+        if ids[True][len(added):] != ids[False] or len(added) > 1:
+            raise Fatal(f"the tokenizer's special tokens around plain text "
+                        f"are not one leading BOS: {ids[True]} with, "
+                        f"{ids[False]} without")
+        bos = added[0] if added else None
+        with self._client_lock:
+            self._bos[model] = bos
+        return bos
+
     def _detokenize(self, model: str, ids: Sequence[int]) -> str:
         js, _ = self._post("/detokenize", {"model": model, "tokens": list(ids)})
         return str(js["prompt"])
+
+
+# top log probabilities of the one generated token that the answers read
+# asks for, to check that the server reports log probabilities
+LOGPROB_CHECK_K = 5
+
+
+def _check_log_probabilities(form: str, choice: Mapping[str, Any]) -> None:
+    """Refuse a reply whose values are not log probabilities.  A server
+    started with --logprobs-mode raw_logits or processed_logits returns
+    logits in their place.  The generated token's top LOGPROB_CHECK_K
+    values must satisfy sum exp <= 1, which log probabilities do and
+    logits, whose largest is typically well above 0, do not."""
+    lp = choice.get("logprobs") or {}
+    tops = lp.get("top_logprobs") or []
+    if not tops or not tops[0]:
+        raise Fatal(f"answer {form!r}: no top log probabilities for the "
+                    f"generated token, so the reply cannot be checked to "
+                    f"hold log probabilities")
+    vals = [float(v) for v in tops[0].values()]
+    top = max(vals)
+    total = top + math.log(math.fsum(math.exp(v - top) for v in vals))
+    if total > 1e-6:
+        raise Fatal(f"answer {form!r}: the generated token's top values sum "
+                    f"to exp({total:.3g}) > 1, so they are logits, not log "
+                    f"probabilities; start the server with the default "
+                    f"--logprobs-mode")
 
 
 def _open_flags(messages: Sequence[Message]) -> JSONDict:

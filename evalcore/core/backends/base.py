@@ -425,16 +425,42 @@ def open_prefix_problem(messages: Sequence[Message]) -> str | None:
     """Why an open answer prefix cannot be rendered alike everywhere, or
     None: it ends in whitespace, which some chat templates keep (Qwen2.5,
     Qwen3) and others strip (Llama 3, Mistral, Gemma 3), so "Answer: "
-    would be read differently by family.  The space between prefix and
-    answer belongs to the answer's forms (`leading_space_forms`)."""
+    would be read differently by family; or it is empty, which renders the
+    assistant header without the separator the generation prompt writes
+    on some templates (Llama 3.1 drops its "\n\n").  The space between
+    prefix and answer belongs to the answer's forms
+    (`leading_space_forms`), and a request with nothing to prefix ends in
+    the user turn."""
     if not open_prefix(messages):
         return None
     text = str(messages[-1]["content"])
+    if not text:
+        return ("the answer prefix is empty, which some chat templates "
+                "render without the separator of their generation prompt: "
+                "end the messages at the user turn instead")
     if text != text.rstrip():
         return (f"the answer prefix {text!r} ends in whitespace, which some "
                 f"chat templates keep and others strip: end the prefix "
                 f"without it and put the space in the answers "
                 f"(leading_space_forms)")
+    return None
+
+
+def bos_problem(ids: Sequence[int], bos: int | None, adds_bos: bool
+                ) -> str | None:
+    """Why a templated prompt's BOS is wrong, or None.  `bos` is the BOS
+    token id (None when there is none or it is unknown) and `adds_bos`
+    whether the tokenizer adds it to plain text.  Refused: two BOS tokens
+    at the start, and no BOS where the tokenizer adds one (the model was
+    trained with it)."""
+    if bos is None:
+        return None
+    if list(ids[:2]) == [bos, bos]:
+        return "the rendered prompt begins with two BOS tokens"
+    if adds_bos and list(ids[:1]) != [bos]:
+        return ("the chat template writes no BOS, which the tokenizer adds "
+                "to plain text: the model would read a prompt without the "
+                "BOS it was trained with")
     return None
 
 

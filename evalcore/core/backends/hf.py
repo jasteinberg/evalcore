@@ -28,6 +28,7 @@ from .base import (
     Response,
     answer_forms,
     answer_read,
+    bos_problem,
     checkpoint,
     decode_signature,
     filled,
@@ -400,16 +401,10 @@ class HFBackend(Backend):
         bos = self.tok.bos_token_id
         if bos is None:
             return None
-        if list(ids[:2]) == [bos, bos]:
-            return "the rendered prompt begins with two BOS tokens"
         if self._adds_bos is None:
             self._adds_bos = list(self.tok("x", add_special_tokens=True)
                                   ["input_ids"])[:1] == [bos]
-        if self._adds_bos and list(ids[:1]) != [bos]:
-            return ("the chat template writes no BOS, which the tokenizer "
-                    "adds to plain text: the model would read a prompt "
-                    "without the BOS it was trained with")
-        return None
+        return bos_problem(ids, bos, self._adds_bos)
 
     def complete(self, req: Request) -> Response:
         """A single request is a batch of one.  `execute` calls this whenever
@@ -478,9 +473,13 @@ class HFBackend(Backend):
 
             input_ids        the full sequence, cached positions included:
                              the prompt (generation, plain forward,
-                             candidates) or prompt + target (targets)
+                             candidates), prompt + target (targets), or
+                             prompt + answer tokens (answers, one row per
+                             node of the answers' prefix tree)
             attention_mask   the same width, covering cached + fed positions,
-                             so mask.sum(1) is the full prompt length
+                             so mask.sum(1) is the full prompt length, and
+                             on the target and answers paths the prompt
+                             and its continuation
             padding_side     "left" for generation and plain forward,
                              "right" for candidates and targets
             last             (candidates, answers) per row, the read
@@ -505,7 +504,11 @@ class HFBackend(Backend):
         covers the fed positions only (logits, hidden states, and attention
         weights, which have the fed positions as queries and all T as keys).
         On the candidates path lm_head is applied only at the kept positions
-        (`logits_to_keep`), one per row, with or without reuse.
+        (`logits_to_keep`), one per row, with or without reuse.  On the
+        answers path it is applied at the union of the positions the
+        forward's rows read, so `out.logits[k, j]` is the j-th of those,
+        not position j: a probe reads logits there through the column map
+        of `_kept_forward`, or not at all.
 
         A patch is safe under reuse only at the read position or later
         (generated tokens): `_reusing` stores positions < T - 1, which a
@@ -837,36 +840,52 @@ class HFBackend(Backend):
                   ) -> list[int]:
         """The token ids of one answer form after the prompt, or
         FormRefused: off a token boundary (`_continuation_ids`), or ids that
-        do not decode back to the form in context (`_pieces`).  The checks
-        of one form alone, for the read (`_answer_ids`) and for
-        `boundary_forms`."""
+        do not decode back to the form in context (`_pieces`, including a
+        decode that rewrites the prompt's text).  The checks of one form
+        alone, for the read (`_answer_ids`) and for `boundary_forms`."""
         try:
             seq = self._continuation_ids(prompt, p_ids, form, "answer")
+            back = "".join(self._pieces(p_ids, seq))
         except Fatal as e:
             raise FormRefused(str(e)) from e
-        back = "".join(self._pieces(p_ids, seq))
         if back != form:
             raise FormRefused(f"answer {form!r} tokenises to {seq}, which "
                               f"decodes back as {back!r}")
         return seq
 
-    def boundary_forms(self, req: Request) -> list[tuple[str, ...]]:
-        """`req.answers` as classes (`answer_forms`), each kept to the forms
-        the answers read accepts after `req`'s rendered prompt: those that
-        begin on a token boundary and decode back to their text
-        (`_form_ids`).  Pass the result as Request.answers in place of
-        `req.answers`: the request's key then names exactly the forms read.
+    def boundary_forms(self, req: Request
+                       ) -> tuple[list[tuple[str, ...]], list[tuple[str, str]]]:
+        """`req.answers` as classes (`answer_forms`) kept to the forms the
+        answers read accepts after `req`'s rendered prompt, and each form
+        dropped with the reason.  Pass the classes as Request.answers in
+        place of `req.answers`: the request's key then names exactly the
+        forms read.
 
-        After "Answer:" a bare "A" can merge with the colon (Qwen2.5,
-        Qwen3, Llama 3) while " A" begins on a boundary.  A request holding
-        both forms is refused whole by the read, and this returns the class
-        (" A",).  A form is dropped only for these per-form checks.  The
-        check across forms (none a proper prefix of another) is left to the
-        read, since it depends on the forms kept.
+        A form is refused by the read when it does not begin on a token
+        boundary after the prompt or does not decode back to its text
+        (`_form_ids`).  After "Answer:" a bare "A" merges with the colon on
+        Qwen2.5, Qwen3 and Llama 3 (":A" is one token there) while " A"
+        begins on a boundary.
+
+        Forms are dropped by position, the same in every class.  Every
+        class must have the same number of forms, written in the same
+        pattern at each position (as `leading_space_forms` and
+        `wrapped_forms` write them: bare, space-led, ...).  When the form
+        at position i of any class is refused, position i is dropped from
+        every class.  Why: dropping only the refused forms would give the
+        classes different ways of writing the answer.  On Qwen2.5 ":G" is
+        not one token, so G would keep its bare form while A loses it, and
+        P(G) would hold the mass of a reply with no space after the colon
+        while that mass of A goes to the leakage, biasing the law toward G
+        by the model's no-space propensity.  Dropped by position, every
+        class is read in the same patterns.  The check across forms (none a
+        proper prefix of another) is left to the read, since it depends on
+        the forms kept.
 
         Raises Fatal when `req` is refused (`refusal`), has no answers, or
-        renders to an empty prompt, and when a class keeps no form, naming
-        why each of its forms was dropped."""
+        renders to an empty prompt; when a form is refused and the classes
+        differ in size (no position to drop); and when every position is
+        dropped, naming why each form was."""
         if req.answers is None:
             raise Fatal("boundary_forms needs a request with answers")
         bad = self.refusal(req)
@@ -875,20 +894,37 @@ class HFBackend(Backend):
         prompt, p_ids = self._prompt(req)
         if not p_ids:
             raise Fatal("an answers read needs a non-empty prompt")
-        kept: list[tuple[str, ...]] = []
-        for cls in answer_forms(req.answers):
-            ok, why = [], []
-            for f in cls:
+        classes = answer_forms(req.answers)
+        why: dict[tuple[int, int], str] = {}
+        for k, cls in enumerate(classes):
+            for i, f in enumerate(cls):
                 try:
                     self._form_ids(prompt, p_ids, f)
-                    ok.append(f)
                 except FormRefused as e:
-                    why.append(str(e))
-            if not ok:
-                raise Fatal(f"no form of answer {list(cls)} is read after "
-                            f"this prompt: " + "; ".join(why))
-            kept.append(tuple(ok))
-        return kept
+                    why[(k, i)] = str(e)
+        if not why:
+            return classes, []
+        sizes = {len(c) for c in classes}
+        if len(sizes) > 1:
+            raise Fatal(f"forms {sorted(classes[k][i] for k, i in why)} are "
+                        f"refused after this prompt, and the classes differ "
+                        f"in size {[len(c) for c in classes]}, so they cannot "
+                        f"be dropped by position in every class: "
+                        + "; ".join(why.values()))
+        gone = sorted({i for _, i in why})
+        if len(gone) == sizes.pop():
+            raise Fatal("no position of the forms is read in every class "
+                        "after this prompt: " + "; ".join(why.values()))
+        dropped: list[tuple[str, str]] = []
+        for i in gone:
+            first = min(k for k, j in why if j == i)
+            for k, cls in enumerate(classes):
+                dropped.append((cls[i], why.get(
+                    (k, i), f"position {i} is dropped in every class: "
+                            f"{why[(first, i)]}")))
+        kept = [tuple(f for i, f in enumerate(cls) if i not in gone)
+                for cls in classes]
+        return kept, dropped
 
     def _pieces(self, p_ids: Sequence[int], seq: Sequence[int]) -> list[str]:
         """The text each token of `seq` adds after the prompt `p_ids`:

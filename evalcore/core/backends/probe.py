@@ -11,10 +11,18 @@ the backend
     5. calls `collect(out, enc, reqs)` -- one dict per request
 
 so the hooks see the whole padded batch, and `collect` splits it per row
-using `enc`, which gives the padding side and, per row, either `last` (the
-final real position) or `n_prompt`.  This makes capture correct at any
-batch size: no probe has to assume that its request is row 0, or that the
-last column is a real token.
+using `enc`, which gives the padding side and, per row, `last` (the read
+position), `n_prompt` (the prompt length), or both.  This makes capture
+correct at any batch size: no probe has to assume that its request is row
+0, or that the last column is a real token.
+
+An answers read (Request.answers) runs several rows per request when an
+answer has several tokens: one per maximal node of the answers' prefix
+tree, each the prompt followed by answer tokens.  Every forward of the
+read runs under the probe, one entry per row, so a request appears once per
+row, with `last` = `n_prompt` - 1, the last prompt token, in every row.  A
+patch there enters every factor of every answer.  The request keeps the
+dict of its first row.
 
 Under `HFBackend(prefix_cache=True)` the first forward is fed only the
 uncached tail of the prompt.  `enc` still describes the FULL prompt

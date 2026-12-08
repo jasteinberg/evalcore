@@ -623,6 +623,10 @@ def test_wrapped_forms():
     assert wrapped_forms(["A"], ["**", "_"]) == [
         ("A", " A", "**A", " **A", "_A", " _A")]
     assert wrapped_forms(["A", "B"], []) == leading_space_forms(["A", "B"])
+    for fn in (lambda: leading_space_forms("AB"),
+               lambda: wrapped_forms("AB", ["**"])):
+        with pytest.raises(ValueError, match="read as its characters"):
+            fn()
     for answers, marks in (([" A"], ["**"]), (["A"], [""]), (["A"], [" *"]),
                            (["A"], ["**", "**"])):
         with pytest.raises(ValueError, match="wrapped_forms"):
@@ -735,6 +739,17 @@ def test_a_prefix_moves_the_request_key_and_nothing_else_does():
 @pytest.mark.parametrize("name, kw", [
     ("Qwen/Qwen2.5-0.5B-Instruct", {}),
     ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"})])
+def test_an_empty_prefix_is_refused(name, kw):
+    tok = hub_tokenizer(name)
+    be = HFBackend(None, tok, chat_template_kwargs=kw)
+    req = Request("u", [PREFIXED[0], {"role": "assistant", "content": ""}],
+                  answers=["4", "5"])
+    assert "is empty" in be.refusal(req)
+
+
+@pytest.mark.parametrize("name, kw", [
+    ("Qwen/Qwen2.5-0.5B-Instruct", {}),
+    ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"})])
 def test_a_prefix_ending_in_whitespace_is_refused(name, kw):
     """Qwen keeps the space, Llama strips it: refused on both alike."""
     tok = hub_tokenizer(name)
@@ -776,28 +791,46 @@ def test_malformed_answers_key_and_become_an_error_row(answers):
 # CharTok(("ab",)): "a" then "b" merge into one token, so after a prompt
 # ending in "a" the form "b" is off a token boundary and " b" is not.
 
-def test_boundary_forms_keeps_the_forms_the_read_accepts():
+def test_a_refused_form_drops_its_position_from_every_class():
+    """Only "b" is refused, yet the bare position goes from every class, so
+    each answer is read in the same pattern (" x" alone)."""
     be, _ = _backend()
-    req = user("u", "xa", answers=[("b", " b"), ("c", " c"), "d"])
-    assert be.boundary_forms(req) == [(" b",), ("c", " c"), ("d",)]
+    req = user("u", "xa", answers=leading_space_forms(["b", "c", "d"]))
+    kept, dropped = be.boundary_forms(req)
+    assert kept == [(" b",), (" c",), (" d",)]
+    assert [f for f, _ in dropped] == ["b", "c", "d"]
+    assert "token boundary" in dropped[0][1]
+    assert all("dropped in every class" in w for _, w in dropped[1:])
+
+
+def test_nothing_refused_returns_the_classes_unchanged():
+    be, _ = _backend()
+    req = user("u", "x =", answers=leading_space_forms(["b", "c"]))
+    assert be.boundary_forms(req) == ([("b", " b"), ("c", " c")], [])
 
 
 def test_a_read_of_the_kept_forms_equals_the_read_of_those_forms():
     """The request holding "b" is refused whole; the kept forms read as
-    the same forms written by hand."""
+    the same forms written by hand, under the same key."""
     be, _ = _backend()
-    whole = user("u", "xa", answers=[("b", " b"), ("c", " c")])
+    whole = user("u", "xa", answers=leading_space_forms(["b", "c"]))
     assert "token boundary" in be.complete_batch([whole])[0].error
-    kept = user("u", "xa", answers=be.boundary_forms(whole))
-    by_hand = user("u", "xa", answers=[(" b",), ("c", " c")])
+    kept = user("u", "xa", answers=be.boundary_forms(whole)[0])
+    by_hand = user("u", "xa", answers=[" b", " c"])
     a, b = be.complete_batch([kept, by_hand])
     assert a.ok and b.ok and kept.cache_key == by_hand.cache_key
     assert a.meta["answer_logp"] == b.meta["answer_logp"]
 
 
-def test_a_class_with_no_form_left_is_refused_naming_why():
+def test_classes_of_different_sizes_cannot_drop_by_position():
     be, _ = _backend()
-    with pytest.raises(Fatal, match=r"no form of answer \['b'\].*token boundary"):
+    with pytest.raises(Fatal, match="differ in size"):
+        be.boundary_forms(user("u", "xa", answers=[("b", " b"), "c"]))
+
+
+def test_no_position_left_is_refused_naming_why():
+    be, _ = _backend()
+    with pytest.raises(Fatal, match=r"no position.*token boundary"):
         be.boundary_forms(user("u", "xa", answers=["b", "c"]))
 
 
@@ -809,17 +842,39 @@ def test_boundary_forms_refuses_what_the_read_refuses():
         be.boundary_forms(user("u", "xa", answers=["c", "d"], target=" c"))
 
 
+class SpaceEatingTok(CharTok):
+    """Decodes " ." as "." (as clean_up_tokenization_spaces does), so the
+    form "." after a prompt ending in a space rewrites the prompt's text."""
+
+    def decode(self, ids, **kw):
+        return super().decode(ids, **kw).replace(" .", ".")
+
+
+def test_a_decode_that_rewrites_the_prompt_refuses_only_that_form():
+    tok = SpaceEatingTok()
+    be = HFBackend(KeepLM(len(tok.vocab)), tok, device="cpu")
+    kept, dropped = be.boundary_forms(
+        user("u", "x = ", answers=[(".", "a"), ("b", "c")]))
+    assert kept == [("a",), ("c",)]
+    assert "rewrites the prompt" in dropped[0][1]
+
+
 def test_boundary_forms_after_answer_colon_on_qwen():
-    """Qwen2.5's own tokenizer, read directly: after the open prefix
-    "Answer:" the bare letter joins the colon in one token (":A" is in its
-    vocabulary), so only " A" and " B" are kept."""
+    """Qwen2.5's own tokenizer, read directly: ":A" is one token and ":G"
+    two.  After the open prefix "Answer:" the bare "A" is refused and the
+    bare "G" is not, yet the bare position goes from every class."""
     tok = hub_tokenizer("Qwen/Qwen2.5-0.5B-Instruct")
     assert len(tok.encode(":A", add_special_tokens=False)) == 1
+    assert len(tok.encode(":G", add_special_tokens=False)) == 2
     be = HFBackend(None, tok, device="cpu")
-    req = Request("u", [{"role": "user", "content": "Pick A or B."},
+    req = Request("u", [{"role": "user", "content": "Pick A to J."},
                         {"role": "assistant", "content": "Answer:"}],
-                  answers=[("A", " A"), ("B", " B")])
-    assert be.boundary_forms(req) == [(" A",), (" B",)]
+                  answers=leading_space_forms(list("ABCDEFGHIJ")))
+    kept, dropped = be.boundary_forms(req)
+    assert kept == [(" " + c,) for c in "ABCDEFGHIJ"]
+    reasons = dict(dropped)
+    assert "token boundary" in reasons["A"]
+    assert "dropped in every class" in reasons["G"]
 
 
 # --- an answers read under a probe -------------------------------------------
@@ -927,3 +982,32 @@ def test_a_patch_moves_the_read():
                                           patched.meta["answer_logp"],
                                           strict=True))
     assert diff > 1e-3
+
+
+def test_one_forward_holding_rows_with_different_read_positions():
+    """Request "a" reads 4..16 on the prompt "x =": its one row is the
+    prompt + "1" (n + 1 tokens, the read at n - 1).  Request "b" reads 4
+    and 5 on "xy =", one character longer: its row is its prompt (also
+    n + 1 tokens, the read at n).  The two rows share one forward, with
+    different `last`.  Each request's capture and read equal its
+    hand-patched unpadded reference."""
+    be, model, tok, probe = _probed_backend()
+    reqs = [user("a", "x =", {"patch": 2.0}, answers=NUMBER_ANSWERS),
+            user("b", "xy =", {"patch": 2.0}, answers=["4", "5"])]
+    out = be.complete_batch(reqs)
+    for req, r in zip(reqs, out, strict=True):
+        assert r.ok, r.error
+        p_ids = be.prompt_ids(req)
+        n = len(p_ids)
+        read, _ = _at_read_reference(model, p_ids, n - 1, 2.0, probe.direction)
+        assert r.meta["resid_at_read"] == pytest.approx(read.tolist(), abs=TOL)
+        for a, got in zip(req.answers, r.meta["answer_logp"], strict=True):
+            ids = [*p_ids, *[tok.index[c] for c in a]]
+            _, lsm = _at_read_reference(model, ids, n - 1, 2.0,
+                                        probe.direction)
+            want = sum(float(lsm[n - 1 + j, ids[n + j]])
+                       for j in range(len(a)))
+            assert got == pytest.approx(want, abs=TOL)
+    n_a, n_b = (len(be.prompt_ids(r)) for r in reqs)
+    assert n_b == n_a + 1
+    assert out[0].meta["answer_rows"] == out[1].meta["answer_rows"] == 1
