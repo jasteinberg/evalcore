@@ -1,6 +1,7 @@
 """Answers for a forced choice: `leading_space_forms` (each answer as the
-class of its bare and space-led forms, for Request.answers) and
-`sampled_answer_law` (the law from sampled replies: the read that every
+class of its bare and space-led forms, for Request.answers),
+`wrapped_forms` (those and the forms after an opening mark such as "**"),
+and `sampled_answer_law` (the law from sampled replies: the read that every
 model allows, including those whose API returns no log probabilities)."""
 
 from __future__ import annotations
@@ -28,12 +29,49 @@ def leading_space_forms(answers: Sequence[str]) -> list[tuple[str, str]]:
 
     Refused: an answer that already begins with whitespace (its forms
     would not be the answer and its space-led variant)."""
-    out = []
+    return [(c[0], c[1]) for c in _spaced_forms("leading_space_forms",
+                                                answers, ())]
+
+
+def wrapped_forms(answers: Sequence[str], wrappers: Sequence[str]
+                  ) -> list[tuple[str, ...]]:
+    r"""Each answer a as the class of its bare and space-led forms
+    (`leading_space_forms`) and, for each opening mark w in `wrappers`,
+    w + a and " " + w + a: with wrappers ("**",), "A" is the class
+    ("A", " A", "**A", " **A").  Pass the result as Request.answers.
+
+    Only the opening mark is written.  The read gives P(the reply begins
+    with f), so "**A" already counts "**A**" and "**A** because".  The
+    forms begin with different text, so their events are disjoint and
+    P(a) is their sum (`answer_read`), unless one form's tokens are a
+    proper prefix of another's, which the read refuses.  Unlike the space,
+    a mark such as "**" is a choice of format that the model may or may
+    not use: compare the read with and without it before relying on it.
+
+    Refused: an answer that is empty or begins with whitespace, and a mark
+    that is empty, begins with whitespace or is repeated."""
+    marks = list(wrappers)
+    for w in marks:
+        if not isinstance(w, str) or not w or w[0].isspace():
+            raise ValueError(f"wrapped_forms takes opening marks as non-empty "
+                             f"strings with no leading whitespace, got {w!r}")
+    if len(set(marks)) != len(marks):
+        raise ValueError(f"wrapped_forms: repeated marks in {marks!r}")
+    return _spaced_forms("wrapped_forms", answers, marks)
+
+
+def _spaced_forms(who: str, answers: Sequence[str], marks: Sequence[str]
+                  ) -> list[tuple[str, ...]]:
+    """For each answer a: a, " " + a, then w + a and " " + w + a for each
+    mark w.  Refuses an answer that is not a non-empty string without
+    leading whitespace."""
+    out: list[tuple[str, ...]] = []
     for a in answers:
         if not isinstance(a, str) or not a or a[0].isspace():
-            raise ValueError(f"leading_space_forms takes answers as non-empty "
-                             f"strings with no leading whitespace, got {a!r}")
-        out.append((a, " " + a))
+            raise ValueError(f"{who} takes answers as non-empty strings with "
+                             f"no leading whitespace, got {a!r}")
+        out.append((a, " " + a, *(f for w in marks for f in (w + a,
+                                                              " " + w + a))))
     return out
 
 

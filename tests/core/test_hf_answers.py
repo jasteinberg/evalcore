@@ -20,6 +20,7 @@ from evalcore import (
     Probe,
     Request,
     leading_space_forms,
+    wrapped_forms,
 )
 from evalcore.core.backends import Fatal
 from evalcore.core.backends.base import answers_problem
@@ -614,6 +615,35 @@ def test_leading_space_forms():
     for bad in ([" 4", "5"], ["", "5"], [4, 5]):
         with pytest.raises(ValueError, match="no leading whitespace"):
             leading_space_forms(bad)
+
+
+def test_wrapped_forms():
+    assert wrapped_forms(["A", "10"], ["**"]) == [
+        ("A", " A", "**A", " **A"), ("10", " 10", "**10", " **10")]
+    assert wrapped_forms(["A"], ["**", "_"]) == [
+        ("A", " A", "**A", " **A", "_A", " _A")]
+    assert wrapped_forms(["A", "B"], []) == leading_space_forms(["A", "B"])
+    for answers, marks in (([" A"], ["**"]), (["A"], [""]), (["A"], [" *"]),
+                           (["A"], ["**", "**"])):
+        with pytest.raises(ValueError, match="wrapped_forms"):
+            wrapped_forms(answers, marks)
+
+
+def test_a_wrapped_class_reads_as_the_sum_of_its_forms():
+    """Invariance: log P(class) = log sum of P(form), each form read as an
+    answer of its own in the same read.  CharTok has "**" as one token."""
+    tok = CharTok(("**",))
+    be = HFBackend(tiny_qwen(len(tok.vocab), n_layers=1, width=32), tok,
+                   device="cpu")
+    classes = wrapped_forms(["4", "5"], ["**"])
+    by_class, by_form = be.complete_batch([
+        user("c", "x =", answers=classes),
+        user("f", "x =", answers=[f for c in classes for f in c])])
+    assert by_class.ok and by_form.ok, (by_class.error, by_form.error)
+    forms = by_form.meta["answer_logp"]
+    for k in range(2):
+        want = math.log(sum(math.exp(v) for v in forms[4 * k:4 * k + 4]))
+        assert by_class.meta["answer_logp"][k] == pytest.approx(want, abs=TOL)
 
 
 @pytest.mark.parametrize("name, kw, split, major", FAMILIES,

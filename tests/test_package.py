@@ -39,6 +39,7 @@ PUBLIC = {
     "icc1", "effective_n", "wilson_interval", "mcnemar_exact",
     "benjamini_hochberg", "holm", "summarize", "attrition", "sampled_answer_law",
     "leading_space_forms",
+    "wrapped_forms",
     "axis_curves", "axis_data", "axis_bootstrap", "value_curves", "crossing",
     "composition", "susceptibility", "subsampled_sharpness", "explode_tokens",
     "floors", "floors_from_frame", "headroom", "majority_rate",
