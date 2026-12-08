@@ -4,7 +4,9 @@ switched off, and a halted run is still reported."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from support.scripted import Counting, items, make
 import evalcore
 from evalcore import FunctionBackend, Item, grid
 from evalcore.pipeline import Experiment, RunOptions
+from evalcore.provenance import distributions
 from evalcore.tasks.base import Task
 
 pytestmark = pytest.mark.filterwarnings(
@@ -235,3 +238,23 @@ def test_max_cost_bounds_the_whole_sweep_not_each_shard(tmp_path):
     res = exp.sharded(0, 3).run()
     assert res.halted is None
     assert res.dry_run["sweep_to_call"] == res.dry_run["to_call"]
+
+
+def test_an_interpreter_that_cannot_list_distributions_stops_before_any_call(
+        tmp_path, monkeypatch):
+    """The report records the installed distributions, read by running a
+    fresh interpreter.  One that fails must stop the run before the first
+    model call (calibration included), not after a paid sweep: no call,
+    no sink."""
+    bad = tmp_path / "python"
+    bad.write_text("#!/bin/sh\necho 'no site-packages' >&2\nexit 3\n")
+    os.chmod(bad, 0o755)
+    exp, fn = make(tmp_path)
+    monkeypatch.setattr(sys, "executable", str(bad))
+    distributions.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="no site-packages"):
+            exp.run()
+    finally:
+        distributions.cache_clear()
+    assert fn.calls.total() == 0 and not (tmp_path / "r.jsonl").exists()

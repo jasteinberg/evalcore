@@ -46,7 +46,7 @@ from .core.records import (
 from .core.runner import Plan, execute, plan, rendered
 from .core.shards import check_shard, combine_shards, shard_of, shard_path
 from .core.spec import Cell, Unit, digest
-from .provenance import checkout, provenance
+from .provenance import checkout, distributions, provenance
 from .tasks.base import Task
 
 __all__ = ["Experiment", "Results", "RunOptions", "Stage", "job_status",
@@ -609,7 +609,12 @@ class Experiment:
         are skipped and only analyse and report run.  Otherwise the marker
         is set to "running" before the first model-facing stage, so a crash
         leaves "running", never a stale "complete", and is rewritten with
-        the final status at the end (see `job_status`)."""
+        the final status at the end (see `job_status`).
+
+        The installed distributions the report records (`distributions`,
+        cached for the process) are read before the first model-facing
+        stage, so an interpreter that cannot report them stops the run
+        before any model call is made or paid for."""
         assert isinstance(self.out, Path)
         res = Results(self.out)
         res.job_hash = self.job_hash()
@@ -625,6 +630,9 @@ class Experiment:
             res.skipped = (f"job {res.job_hash} already complete "
                            f"({prior['finished_at']})")
         model_stages = ("calibrate", "dry_run", "execute")
+        if not res.skipped and any(getattr(self, n) is not None
+                                   for n in model_stages):
+            distributions()
         for name in self.STAGES:
             stage = getattr(self, name)     # e.g. self.execute: execute_stage
             if (stage is None or (res.halted and name != "report")
