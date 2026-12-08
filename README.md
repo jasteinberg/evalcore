@@ -21,6 +21,12 @@ python -m pip install -e ".[http,dev]"     # extras: http, hf, retrieval, ray, d
 make check                                 # ruff, mypy and pytest, as CI runs them
 ```
 
+By default the tests read Hugging Face tokenizers from the local cache
+only, and a test whose tokenizer is not cached is skipped.
+`EVALCORE_TEST_HUB_DOWNLOADS=1 make check` downloads each missing
+tokenizer at its pinned commit, as CI's full jobs do. The variable accepts
+only `0` or `1`.
+
 From Python:
 
 ```python
@@ -1250,10 +1256,18 @@ experiment directory, with the worktrees first on `PYTHONPATH`, and refuses
 to go on unless every package of the build imports from its worktree. An
 editable install of the same package would otherwise be imported
 silently. It also refuses a Python or installed distributions other than
-those `build.json` records, naming each change. `ws rebuild` re-pins the
-repos given and records the current environment (with no `--code`, only
-the environment), and moves the previous build into `build.json`'s
-history. Rebuilding reruns nothing by itself.
+those `build.json` records, naming each change. An installed distribution
+is one found on the path a fresh `sys.executable` starts with, under the
+same interpreter flags (`-I`, `-E`, `-s`, `-S`) and in the same
+environment. `PYTHONPATH` is included and the working directory is
+excluded. The running process's `sys.path` is not used, because an import
+can extend it: `import ray` adds a directory holding Ray's own copies of
+psutil and colorama. A name found twice is recorded at its first location
+on the path, which is the copy Python imports. Each run's
+`rows.jsonl.run.json` records its distributions by the same definition.
+`ws rebuild` re-pins the repos given and records the current environment
+(with no `--code`, only the environment), and moves the previous build into
+`build.json`'s history. Rebuilding reruns nothing by itself.
 
 `ws install-configs` brings `configs/` up to the build's template and
 records the new template in `SOURCE.json`. Per file:
@@ -1314,6 +1328,8 @@ placeholders where none is set. A passing check calls no model.
 | `GLOSSARY.md` | the vocabulary, and the terms that collide |
 | `tests/golden/` | snapshots of end-to-end outputs. `make snapshots` rewrites them for review |
 | `.githooks/pre-commit` | `make hooks` enables it: blocks a commit that changes library code without a test change, or fails `make check` |
+| `tests/support/tokenizer_revisions.json` | the Hub commit at which the tests read each Hugging Face tokenizer. An upstream change reaches the tests only through an edit of this file. A gated repository without a token is skipped, and so is a tokenizer that is not cached when downloads are off. Any other failure is an error, including a Hub outage when downloads are on |
+| `scripts/tokenizer_drift.py` | compares, for each pin, the git blob ids of the files a tokenizer is built from (`tokenizer.json`, `tokenizer_config.json`, the chat templates, `config.json` and others) at the pinned commit and at `main`. It exits with status 1 when any of them changed. A repository whose `main` moved without touching them is reported and not counted. `--write` moves the pins to `main`, after which the tests are run with downloads on and the pin file is committed on its own. CI runs the script weekly as the `tokenizer-drift` job |
 
 ## Vendoring
 
