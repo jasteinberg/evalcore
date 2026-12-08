@@ -421,6 +421,29 @@ def open_prefix(messages: Sequence[Message]) -> bool:
             and isinstance(last.get("content"), str))
 
 
+OPEN_PREFIX_CHECKS = ("all", "answers")
+
+
+def valid_open_prefix_check(value: str) -> str:
+    """Validate a backend's `open_prefix_check`: the requests on which an
+    open prefix that ends in whitespace or is empty is refused
+    (`open_prefix_problem`).  "all": every request.  "answers": answers
+    reads only, so plain generation may continue such a prefix, rendered
+    as each chat template renders it."""
+    if value not in OPEN_PREFIX_CHECKS:
+        raise ValueError(f"open_prefix_check must be one of "
+                         f"{OPEN_PREFIX_CHECKS}, got {value!r}")
+    return value
+
+
+def checked_open_prefix_problem(req: Request, check: str) -> str | None:
+    """`open_prefix_problem` of `req`'s messages on the requests `check`
+    covers (`valid_open_prefix_check`), else None."""
+    if check == "answers" and req.answers is None:
+        return None
+    return open_prefix_problem(req.messages)
+
+
 def open_prefix_problem(messages: Sequence[Message]) -> str | None:
     """Why an open answer prefix cannot be rendered alike everywhere, or
     None: it ends in whitespace, which some chat templates keep (Qwen2.5,

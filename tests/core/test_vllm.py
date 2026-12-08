@@ -122,3 +122,27 @@ def test_a_config_must_state_the_revision(tmp_path):
            "grid": {"model": ["qwen"]}, "metric": "correct"}
     with pytest.raises(ConfigError, match="revision"):
         from_config(cfg)
+
+
+def test_a_config_sets_the_answers_read_and_the_prefix_check():
+    """The factory passes each option through, and the resolved config
+    writes every default out: prompt_answers false, answer_top_k null,
+    open_prefix_check "all"."""
+    from evalcore import registry
+    spec = {"type": "vllm", "base_url": "http://x:8000", "revision": None}
+    with registry.recording() as rec:
+        be = registry.build("backend", spec)
+    resolved = registry.resolve(spec, rec)
+    assert (resolved["prompt_answers"], resolved["answer_top_k"],
+            resolved["open_prefix_check"]) == (False, None, "all")
+    assert not be.supports_answers
+    exact = registry.build("backend", {**spec, "prompt_answers": True,
+                                       "open_prefix_check": "answers"})
+    assert exact.prompt_answers and exact.open_prefix_check == "answers"
+    top = registry.build("backend", {**spec, "answer_top_k": 5})
+    assert top.answer_top_k == 5 and top.supports_answers
+    with pytest.raises(ValueError, match="give one"):
+        registry.build("backend", {**spec, "prompt_answers": True,
+                                   "answer_top_k": 5})
+    with pytest.raises(ValueError, match="open_prefix_check"):
+        registry.build("backend", {**spec, "open_prefix_check": "none"})

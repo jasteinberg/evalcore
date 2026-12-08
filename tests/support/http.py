@@ -71,7 +71,7 @@ def vllm_server(url: str = "http://10.0.0.7:8000", models: dict | None = None,
                 revision: str | None = "abc123", api_key: str | None = None,
                 reply: dict | None = None, answer_top_k: int | None = None,
                 handler: Callable[[Any], Any] | None = None,
-                prompt_answers: bool = False,
+                prompt_answers: bool = False, open_prefix_check: str = "all",
                 ) -> tuple[VLLMBackend, list[Any]]:
     """A VLLMBackend whose client reaches a scripted server, and the list
     of requests it received.  `handler` answers every path but
@@ -89,7 +89,8 @@ def vllm_server(url: str = "http://10.0.0.7:8000", models: dict | None = None,
 
     be = VLLMBackend(url, revision=revision, api_key=api_key,
                      default_params={"model": "qwen", "max_tokens": 8},
-                     answer_top_k=answer_top_k, prompt_answers=prompt_answers)
+                     answer_top_k=answer_top_k, prompt_answers=prompt_answers,
+                     open_prefix_check=open_prefix_check)
     be._client_args = {**be._client_args,
                        "transport": httpx.MockTransport(handle)}
     be.client.close()

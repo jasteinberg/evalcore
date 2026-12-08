@@ -1,6 +1,8 @@
 """Specs for the echo, http and hf backends, with the factory's defaults
 (tests/pipeline/test_template.py pins each against the registry); any
-other registered backend is a {"type": ...} dict.
+other registered backend is a {"type": ...} dict.  The vllm backend is
+one: its `revision` is required and may be None, which a field here
+cannot state, since a None field is left out.
 
 A field set to None is left out of the resolved config, so it takes the
 factory's default (which is None for every optional field here).
@@ -29,6 +31,7 @@ class HTTP:
     default_params: dict | None = None
     base_url: str | None = None
     timeout: float = 120.0
+    answer_top_k: int | None = None
 
 
 @dataclass(kw_only=True)
@@ -41,6 +44,9 @@ class HF:
     device: str | None = None
     generate: bool = False
     default_params: dict | None = None
+    answer_top_k: int | None = None
+    chat_template_kwargs: dict | None = None
+    open_prefix_check: str = "all"
 
 
 def echo() -> Echo:

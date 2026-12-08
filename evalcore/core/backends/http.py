@@ -26,14 +26,15 @@ from .base import (
     answer_forms,
     answer_read,
     bos_problem,
+    checked_open_prefix_problem,
     flat_forms,
     merge_params,
     open_prefix,
-    open_prefix_problem,
     positive_int,
     proper_prefix_problem,
     refuse_unread,
     require,
+    valid_open_prefix_check,
 )
 
 # --- HTTP chat backends -----------------------------------------------------
@@ -658,8 +659,9 @@ class VLLMBackend(HTTPBackend):
     (`open_prefix`) are sent with continue_final_message true and
     add_generation_prompt false, so the server renders the final message
     open and the reply continues it, as HFBackend renders it.  A prefix
-    ending in whitespace is refused (`open_prefix_problem`), and the
-    request's key says the prefix was open (`key_context`).
+    that ends in whitespace or is empty is refused (`open_prefix_problem`)
+    on every request, or with open_prefix_check="answers" on answers reads
+    only, and the request's key says the prefix was open (`key_context`).
 
     `prompt_answers=True` reads `Request.answers` exactly, from prompt log
     probabilities (`_prompt_answers_call`), in place of the partial top-k
@@ -672,7 +674,8 @@ class VLLMBackend(HTTPBackend):
                  extra_headers: Mapping[str, str] | None = None,
                  default_params: Mapping[str, Any] | None = None,
                  answer_top_k: int | None = None,
-                 prompt_answers: bool = False) -> None:
+                 prompt_answers: bool = False,
+                 open_prefix_check: str = "all") -> None:
         if prompt_answers and answer_top_k is not None:
             raise ValueError("prompt_answers reads every answer exactly, "
                              "answer_top_k partially: give one")
@@ -682,6 +685,7 @@ class VLLMBackend(HTTPBackend):
                          answer_top_k=answer_top_k)
         self.revision = revision
         self.prompt_answers = prompt_answers
+        self.open_prefix_check = valid_open_prefix_check(open_prefix_check)
         self.supports_answers = prompt_answers or answer_top_k is not None
         self._served: list[dict[str, Any]] | None = None
         self._bos: dict[str, int | None] = {}
@@ -732,7 +736,8 @@ class VLLMBackend(HTTPBackend):
                 else None)
 
     def refusal(self, req: Request) -> str | None:
-        base = super().refusal(req) or open_prefix_problem(req.messages)
+        base = super().refusal(req) or checked_open_prefix_problem(
+            req, self.open_prefix_check)
         if base is not None:
             return base
         model = merge_params(self.default_params, req.params).get("model")

@@ -191,21 +191,32 @@ def _search_qa(n_towns: int = 20, seed: int = 0, k: int = 3) -> TaskSpec:
 
 @register("backend", "http")
 def _http(flavour: str, default_params: Mapping[str, Any] | None = None,
-          base_url: str | None = None, timeout: float = 120.0) -> Backend:
-    """API key from the environment ($ANTHROPIC_API_KEY, ...)."""
+          base_url: str | None = None, timeout: float = 120.0,
+          answer_top_k: int | None = None) -> Backend:
+    """API key from the environment ($ANTHROPIC_API_KEY, ...).
+    `answer_top_k`: the partial answers read from the first token's top k
+    (flavours that return top log probabilities)."""
     return HTTPBackend(flavour, base_url=base_url, timeout=timeout,
-                       default_params=default_params)
+                       default_params=default_params,
+                       answer_top_k=answer_top_k)
 
 
 @register("backend", "vllm")
 def _vllm(base_url: str, revision: str | None,
           default_params: Mapping[str, Any] | None = None,
-          timeout: float = 120.0) -> Backend:
+          timeout: float = 120.0, answer_top_k: int | None = None,
+          prompt_answers: bool = False,
+          open_prefix_check: str = "all") -> Backend:
     """A vLLM server.  `revision` is required (null states that the weights
     are fixed by their path).  API key, if the server wants one, from
-    $VLLM_API_KEY."""
+    $VLLM_API_KEY.  The answers read: `prompt_answers` (exact, from prompt
+    log probabilities) or `answer_top_k` (partial), not both.
+    `open_prefix_check`: "all" or "answers" (`VLLMBackend`)."""
     return VLLMBackend(base_url, revision=revision, timeout=timeout,
-                       default_params=default_params)
+                       default_params=default_params,
+                       answer_top_k=answer_top_k,
+                       prompt_answers=prompt_answers,
+                       open_prefix_check=open_prefix_check)
 
 
 def _hf_load(head: str, model: str, revision: str | None, dtype: str,
@@ -225,10 +236,19 @@ def _hf_load(head: str, model: str, revision: str | None, dtype: str,
 @register("backend", "hf")
 def _hf(model: str, revision: str | None = None, dtype: str = "float32",
         device: str | None = None, generate: bool = False,
-        default_params: Mapping[str, Any] | None = None) -> Backend:
+        default_params: Mapping[str, Any] | None = None,
+        answer_top_k: int | None = None,
+        chat_template_kwargs: Mapping[str, Any] | None = None,
+        open_prefix_check: str = "all") -> Backend:
+    """`answer_top_k`: list the k most probable first reply tokens beside
+    an answers read.  `chat_template_kwargs`: passed to the chat template
+    (Llama 3.2's date_string).  `open_prefix_check`: "all" or "answers"
+    (`HFBackend`)."""
     m, tok = _hf_load("causal", model, revision, dtype, device)
     return HFBackend(m, tok, device=device, generate=generate,
-                     default_params=default_params)
+                     default_params=default_params, answer_top_k=answer_top_k,
+                     chat_template_kwargs=chat_template_kwargs,
+                     open_prefix_check=open_prefix_check)
 
 
 @register("backend", "echo")

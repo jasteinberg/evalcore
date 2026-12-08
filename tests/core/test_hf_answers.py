@@ -736,6 +736,17 @@ def test_a_prefix_moves_the_request_key_and_nothing_else_does():
     assert be.key_context(plain) is None
 
 
+def test_with_the_check_on_answers_only_generation_may_continue_any_prefix():
+    tok = hub_tokenizer("Qwen/Qwen2.5-0.5B-Instruct")
+    be = HFBackend(None, tok, open_prefix_check="answers")
+    spaced = [PREFIXED[0], {"role": "assistant", "content": "Answer: "}]
+    assert be.refusal(Request("u", spaced)) is None
+    assert "ends in whitespace" in be.refusal(
+        Request("u", spaced, answers=["4", "5"]))
+    with pytest.raises(ValueError, match="open_prefix_check"):
+        HFBackend(None, tok, open_prefix_check="none")
+
+
 @pytest.mark.parametrize("name, kw", [
     ("Qwen/Qwen2.5-0.5B-Instruct", {}),
     ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"})])

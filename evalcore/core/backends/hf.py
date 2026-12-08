@@ -29,18 +29,19 @@ from .base import (
     answer_forms,
     answer_read,
     bos_problem,
+    checked_open_prefix_problem,
     checkpoint,
     decode_signature,
     filled,
     flat_forms,
     merge_params,
     open_prefix,
-    open_prefix_problem,
     positive_int,
     proper_prefix_problem,
     refuse_dropped,
     require,
     unread_params,
+    valid_open_prefix_check,
     weight_dtypes,
 )
 from .probe import FunctionProbe, Probe
@@ -177,7 +178,8 @@ class HFBackend(Backend):
                  prefix_cache: bool = False,
                  prefix_slots: int | None = None,
                  answer_top_k: int | None = None,
-                 chat_template_kwargs: Mapping[str, Any] | None = None
+                 chat_template_kwargs: Mapping[str, Any] | None = None,
+                 open_prefix_check: str = "all"
                  ) -> None:
         if prefix_cache and prefix_slots is None:
             raise ValueError(
@@ -190,6 +192,7 @@ class HFBackend(Backend):
             positive_int("prefix_slots", prefix_slots)
         if answer_top_k is not None:
             positive_int("answer_top_k", answer_top_k)
+        self.open_prefix_check = valid_open_prefix_check(open_prefix_check)
         # how many of the most probable first reply tokens an answers read
         # lists in meta["answer_top"] (None: not listed)
         self.answer_top_k = answer_top_k
@@ -380,7 +383,8 @@ class HFBackend(Backend):
             return None
         from jinja2 import TemplateError
         prefix = self._open_prefix(req)
-        problem = open_prefix_problem(req.messages) if prefix else None
+        problem = (checked_open_prefix_problem(req, self.open_prefix_check)
+                   if prefix else None)
         if problem is not None:
             return problem
         try:
@@ -699,11 +703,13 @@ class HFBackend(Backend):
         empty assistant turn opened after it, and the model would answer
         after its own finished message.
 
-        A prefix ending in whitespace is refused (`_prompt_refusal`): some
-        templates keep it (Qwen2.5, Qwen3) and others strip it (Llama 3,
+        A prefix ending in whitespace, or empty, is refused
+        (`_prompt_refusal`, `open_prefix_problem`): some templates keep
+        the whitespace (Qwen2.5, Qwen3) and others strip it (Llama 3,
         Mistral, Gemma 3), so "Answer: " would be read differently by
         family.  The space between prefix and answer belongs to the
-        answer's forms (`leading_space_forms`)."""
+        answer's forms (`leading_space_forms`).  The refusal covers every
+        request, or with open_prefix_check="answers" answers reads only."""
         if self._templated():
             msgs = [dict(m) for m in req.messages]
             # a request ending in a user turn gets the generation prompt

@@ -158,6 +158,14 @@ def test_a_prefix_empty_or_ending_in_whitespace_is_refused(prefix, needle):
     assert needle in be.refusal(req)
 
 
+def test_with_the_check_on_answers_only_generation_may_continue_any_prefix():
+    be, _ = vllm_server(open_prefix_check="answers", prompt_answers=True)
+    spaced = [PREFIXED[0], {"role": "assistant", "content": "Answer: "}]
+    assert be.refusal(Request("u", spaced, {"model": "qwen"})) is None
+    assert "ends in whitespace" in be.refusal(
+        Request("u", spaced, {"model": "qwen"}, answers=["A", "B"]))
+
+
 # --- the answers read from prompt log probabilities --------------------------
 
 def test_one_token_answers_after_an_open_prefix():
