@@ -1,0 +1,15 @@
+{
+  "EleutherAI/pythia-70m": "a39f36b100fe8a5377810d56c3f4789b9c53ac42",
+  "Qwen/Qwen2.5-0.5B-Instruct": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "Qwen/Qwen3-4B": "1cfa9a7208912126459214e8b04321603b3df60c",
+  "allenai/OLMo-2-1124-7B-Instruct": "470b1fba1ae01581f270116362ee4aa1b97f4c84",
+  "google/gemma-2-2b-it": "299a8560bedf22ed1c72a8a11e7dce4a7f9f51f8",
+  "google/gemma-3-1b-it": "dcc83ea841ab6100d6b47a070329e1ba4cf78752",
+  "google/gemma-4-12B-it": "43c9d014b231474fa7212dbb48a762566c2b255d",
+  "google/gemma-4-E2B-it": "4adf15748de9e1a0097b6274cee9c15836c41c37",
+  "meta-llama/Llama-3.1-8B-Instruct": "0e9e39f249a16976918f6564b8830bc894c89659",
+  "meta-llama/Llama-3.2-3B-Instruct": "0cb88a4f764b7a12671c53f0838cd831a0843b95",
+  "microsoft/Phi-4-mini-instruct": "cfbefacb99257ffa30c83adab238a50856ac3083",
+  "mistralai/Ministral-8B-Instruct-2410": "2f494a194c5b980dfb9772cb92d26cbb671fce5a",
+  "mistralai/Mistral-7B-Instruct-v0.3": "c170c708c41dac9275d15a8fff4eca08d52bab71"
+}

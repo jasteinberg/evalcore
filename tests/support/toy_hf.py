@@ -1,10 +1,15 @@
 """Stand-ins for a Hugging Face checkpoint: a character tokenizer, a
 mean-pool causal LM, a recorder that writes down what the model was fed,
-and a random-init Qwen2.  Nothing is downloaded.  Import after
+and a random-init Qwen2.  Nothing is downloaded, except by
+hub_tokenizer when EVALCORE_TEST_HUB_DOWNLOADS=1.  Import after
 `pytest.importorskip("torch")` (and "transformers" for `tiny_qwen` or a
 batched tokenizer call)."""
 
 from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
 
 import torch
 
@@ -182,17 +187,43 @@ def unpadded_logp(model: torch.nn.Module, tok, prompt: str, text: str) -> float:
                for t in range(len(p_ids), len(ids)))
 
 
+# Each Hub tokenizer the tests read, pinned to a commit of its repository:
+# an upstream change reaches the tests only through an edit of this file.
+# scripts/tokenizer_drift.py reports pins whose tokenizer files changed on
+# the Hub's main since.
+TOKENIZER_REVISIONS: dict[str, str] = json.loads(
+    (Path(__file__).with_name("tokenizer_revisions.json")).read_text())
+
+# "1": a pinned revision missing from the local cache is downloaded (CI's
+# full jobs set it).  "0", or unset: the local cache only, and a missing
+# revision skips.
+HUB_DOWNLOADS_ENV = "EVALCORE_TEST_HUB_DOWNLOADS"
+
+
+def hub_downloads() -> bool:
+    """Whether hub_tokenizer may download (HUB_DOWNLOADS_ENV)."""
+    value = os.environ.get(HUB_DOWNLOADS_ENV, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{HUB_DOWNLOADS_ENV}={value!r}: give 0 or 1")
+    return value == "1"
+
+
 def hub_tokenizer(name: str):
-    """A Hugging Face tokenizer, from the local cache or downloaded from the
-    Hub; skip where it cannot be had (a gated repository without a token,
-    or no network and not cached).  On CI this downloads every ungated
-    family's tokenizer and skips the gated ones."""
+    """A Hugging Face tokenizer at its pinned revision (TOKENIZER_REVISIONS,
+    a KeyError for a repository not pinned there), from the local cache,
+    or downloaded when hub_downloads().  Skip where it cannot be had: not
+    cached with downloads off, or a gated repository without a token."""
     import pytest
     transformers = pytest.importorskip("transformers")
+    revision = TOKENIZER_REVISIONS[name]
+    downloads = hub_downloads()
     try:
-        return transformers.AutoTokenizer.from_pretrained(name)
+        return transformers.AutoTokenizer.from_pretrained(
+            name, revision=revision, local_files_only=not downloads)
     except OSError as e:
-        pytest.skip(f"{name} tokenizer unavailable: {str(e).splitlines()[0]}")
+        how = "cache or Hub" if downloads else f"cache ({HUB_DOWNLOADS_ENV}=0)"
+        pytest.skip(f"{name}@{revision[:12]} not in the {how}: "
+                    f"{str(e).splitlines()[0]}")
 
 
 def tiny_qwen(vocab: int, n_layers: int, width: int) -> torch.nn.Module:

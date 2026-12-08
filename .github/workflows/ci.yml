@@ -29,6 +29,10 @@ jobs:
   # oldest transformers the hf extra allows and on the newest release.
   full:
     runs-on: ubuntu-latest
+    env:
+      # Hub tokenizers (tests/support/tokenizer_revisions.json) download at
+      # their pinned commits; the gated ones skip
+      EVALCORE_TEST_HUB_DOWNLOADS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -44,3 +48,17 @@ jobs:
       - run: python -m pip install -e ".[http,hf,retrieval,ray,dev]" "transformers${{ matrix.transformers }}" sentencepiece
       - run: python -c "import transformers, ray; print('transformers', transformers.__version__, 'ray', ray.__version__)"
       - run: pytest -q -rs -W error::RuntimeWarning
+
+  # Weekly only: fails when a pinned test tokenizer's files changed on the
+  # Hub since its pin, so an upstream change is adopted by a commit
+  # (scripts/tokenizer_drift.py --write) and never reaches CI unannounced.
+  tokenizer-drift:
+    if: ${{ github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install huggingface_hub
+      - run: python scripts/tokenizer_drift.py
