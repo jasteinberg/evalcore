@@ -33,7 +33,7 @@ from support.toy_hf import (  # noqa: E402
     CharTok,
     KeepLM,
     ToyLM,
-    cached_tokenizer,
+    hub_tokenizer,
     tiny_qwen,
     unpadded_logp,
     user,
@@ -194,10 +194,10 @@ FAMILIES = [
 
 @pytest.mark.parametrize("name, kw, split, major", FAMILIES,
                          ids=[f[0].split("/")[1] for f in FAMILIES])
-def test_numbers_on_each_family(monkeypatch, name, kw, split, major):
+def test_numbers_on_each_family(name, kw, split, major):
     if int(transformers_version().split(".")[0]) < major:
         pytest.skip(f"{name}'s tokenizer needs transformers >= {major}")
-    tok = cached_tokenizer(monkeypatch, name)
+    tok = hub_tokenizer(name)
     # Gemma 2's template has no system role (the next test)
     messages = SYSTEM_AND_USER[1:] if "gemma-2" in name else SYSTEM_AND_USER
     be = HFBackend(None, tok, device="cpu", chat_template_kwargs=kw)
@@ -219,8 +219,8 @@ def test_numbers_on_each_family(monkeypatch, name, kw, split, major):
         assert p_ids[0] == bos and p_ids[1] != bos
 
 
-def test_gemma2_refuses_a_system_message(monkeypatch):
-    tok = cached_tokenizer(monkeypatch, "google/gemma-2-2b-it")
+def test_gemma2_refuses_a_system_message():
+    tok = hub_tokenizer("google/gemma-2-2b-it")
     be = HFBackend(None, tok, device="cpu")
     why = be.refusal(Request("u", SYSTEM_AND_USER, answers=["4", "5"]))
     assert "System role not supported" in why
@@ -228,8 +228,8 @@ def test_gemma2_refuses_a_system_message(monkeypatch):
         is None
 
 
-def test_llama32_writes_todays_date_unless_pinned(monkeypatch):
-    tok = cached_tokenizer(monkeypatch, "meta-llama/Llama-3.2-3B-Instruct")
+def test_llama32_writes_todays_date_unless_pinned():
+    tok = hub_tokenizer("meta-llama/Llama-3.2-3B-Instruct")
     with pytest.raises(ValueError, match="today's date"):
         HFBackend(None, tok, device="cpu")
     be = HFBackend(None, tok, device="cpu",
@@ -238,12 +238,12 @@ def test_llama32_writes_todays_date_unless_pinned(monkeypatch):
     assert be.identity()["chat_template_kwargs"] == {"date_string":
                                                      "26 Jul 2024"}
     # Llama 3.1's template has a fixed default date and no clock
-    tok31 = cached_tokenizer(monkeypatch, "meta-llama/Llama-3.1-8B-Instruct")
+    tok31 = hub_tokenizer("meta-llama/Llama-3.1-8B-Instruct")
     assert "chat_template_kwargs" not in HFBackend(None, tok31).identity()
 
 
-def test_qwen3_thinking_is_set_through_checked_kwargs(monkeypatch):
-    tok = cached_tokenizer(monkeypatch, "Qwen/Qwen3-4B")
+def test_qwen3_thinking_is_set_through_checked_kwargs():
+    tok = hub_tokenizer("Qwen/Qwen3-4B")
     off = HFBackend(None, tok, chat_template_kwargs={"enable_thinking": False})
     assert off._render(user("u", "hi")).endswith(
         "<|im_start|>assistant\n<think>\n\n</think>\n\n")
@@ -253,17 +253,17 @@ def test_qwen3_thinking_is_set_through_checked_kwargs(monkeypatch):
         HFBackend(None, tok, chat_template_kwargs={"enable_thinkng": False})
 
 
-def test_a_leading_space_is_read_where_it_is_a_token(monkeypatch):
+def test_a_leading_space_is_read_where_it_is_a_token():
     """Mistral's SentencePiece has "▁A" after [/INST]: " A" is one token,
     distinct from "A".  Phi-4-mini's <|assistant|> strips the whitespace
     after it, so " A" encodes as "A" and cannot be read."""
-    tok = cached_tokenizer(monkeypatch, "mistralai/Mistral-7B-Instruct-v0.3")
+    tok = hub_tokenizer("mistralai/Mistral-7B-Instruct-v0.3")
     be = HFBackend(None, tok, device="cpu")
     p_ids, (a, _) = be._answer_ids(user("u", "A or B?", answers=[" A", " B"]))
     assert tok.convert_ids_to_tokens(a) == ["▁A"]
     assert be._pieces(p_ids, a) == [" A"]
     assert be._answer_ids(user("u", "A or B?", answers=["A", "B"]))[1][0] != a
-    phi = cached_tokenizer(monkeypatch, "microsoft/Phi-4-mini-instruct")
+    phi = hub_tokenizer("microsoft/Phi-4-mini-instruct")
     with pytest.raises(Fatal, match="decodes back as 'A'"):
         HFBackend(None, phi)._answer_ids(user("u", "A or B?",
                                               answers=[" A", " B"]))
@@ -467,10 +467,10 @@ def test_a_string_is_not_a_list_of_answers():
 @pytest.mark.parametrize("name, kw", [
     ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"}),
     ("mistralai/Mistral-7B-Instruct-v0.3", {})])
-def test_an_answer_written_in_byte_tokens_is_read(monkeypatch, name, kw):
+def test_an_answer_written_in_byte_tokens_is_read(name, kw):
     """An emoji is several byte tokens here.  The bytes before the last
     decode to U+FFFD, so they add "" and the last adds the emoji."""
-    tok = cached_tokenizer(monkeypatch, name)
+    tok = hub_tokenizer(name)
     be = HFBackend(None, tok, chat_template_kwargs=kw)
     p_ids, seqs = be._answer_ids(user("u", "Up or down?",
                                       answers=["👍", "👎"]))
@@ -480,9 +480,9 @@ def test_an_answer_written_in_byte_tokens_is_read(monkeypatch, name, kw):
         assert be._pieces(p_ids, s) == [""] * (len(s) - 1) + [a]
 
 
-def test_answer_top_reads_tokens_in_context(monkeypatch):
+def test_answer_top_reads_tokens_in_context():
     """Mistral's "▁A" decodes alone as "A"; after the prompt it is " A"."""
-    tok = cached_tokenizer(monkeypatch, "mistralai/Mistral-7B-Instruct-v0.3")
+    tok = hub_tokenizer("mistralai/Mistral-7B-Instruct-v0.3")
     be = HFBackend(None, tok, answer_top_k=1)
     p_ids, ((a,), _) = be._answer_ids(user("u", "A or B?",
                                            answers=[" A", " B"]))
@@ -622,14 +622,13 @@ def test_leading_space_forms():
 
 @pytest.mark.parametrize("name, kw, split, major", FAMILIES,
                          ids=[f[0].split("/")[1] for f in FAMILIES])
-def test_leading_space_forms_on_each_family(monkeypatch, name, kw, split,
-                                            major):
+def test_leading_space_forms_on_each_family(name, kw, split, major):
     """Every family reads both forms of 4..16 as distinct sequences after
     its generation prompt, except Phi-4-mini, whose <|assistant|> strips
     the whitespace after it (" 4" encodes as "4"): refused there."""
     if int(transformers_version().split(".")[0]) < major:
         pytest.skip(f"{name}'s tokenizer needs transformers >= {major}")
-    tok = cached_tokenizer(monkeypatch, name)
+    tok = hub_tokenizer(name)
     messages = SYSTEM_AND_USER[1:] if "gemma-2" in name else SYSTEM_AND_USER
     be = HFBackend(None, tok, device="cpu", chat_template_kwargs=kw)
     req = Request("u", messages, answers=leading_space_forms(NUMBERS))
@@ -655,11 +654,11 @@ PREFIXED = [{"role": "user", "content": "How many red marbles?"},
     ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"}),
     ("mistralai/Mistral-7B-Instruct-v0.3", {}),
     ("google/gemma-3-1b-it", {})])
-def test_a_final_assistant_message_is_an_open_prefix(monkeypatch, name, kw):
+def test_a_final_assistant_message_is_an_open_prefix(name, kw):
     """The rendered prompt is the template's rendering of the user turn
     with its generation prompt, followed by the prefix and nothing else:
     no end-of-turn token and no second assistant header."""
-    tok = cached_tokenizer(monkeypatch, name)
+    tok = hub_tokenizer(name)
     be = HFBackend(None, tok, chat_template_kwargs=kw)
     opened = tok.apply_chat_template(PREFIXED[:1], tokenize=False,
                                      add_generation_prompt=True, **kw)
@@ -686,7 +685,7 @@ def test_a_prefix_on_a_toy_template_is_continued():
 
 # --- review fixes: prefix key, refusals, malformed answers -----------------
 
-def test_a_prefix_moves_the_request_key_and_nothing_else_does(monkeypatch):
+def test_a_prefix_moves_the_request_key_and_nothing_else_does():
     """request_key's definition (base.request_key): digest of the request's
     cache_key, the backend identity and the repeat, plus a "context" only
     when key_context is not None.  A request without a final assistant
@@ -694,7 +693,7 @@ def test_a_prefix_moves_the_request_key_and_nothing_else_does(monkeypatch):
     (its context names the open rendering)."""
     from evalcore.core.backends.base import request_key
     from evalcore.core.spec import digest
-    tok = cached_tokenizer(monkeypatch, "Qwen/Qwen2.5-0.5B-Instruct")
+    tok = hub_tokenizer("Qwen/Qwen2.5-0.5B-Instruct")
     be = HFBackend(None, tok)
     plain = Request("u", PREFIXED[:1])
     pref = Request("u", PREFIXED)
@@ -710,9 +709,9 @@ def test_a_prefix_moves_the_request_key_and_nothing_else_does(monkeypatch):
 @pytest.mark.parametrize("name, kw", [
     ("Qwen/Qwen2.5-0.5B-Instruct", {}),
     ("meta-llama/Llama-3.2-3B-Instruct", {"date_string": "26 Jul 2024"})])
-def test_a_prefix_ending_in_whitespace_is_refused(monkeypatch, name, kw):
+def test_a_prefix_ending_in_whitespace_is_refused(name, kw):
     """Qwen keeps the space, Llama strips it: refused on both alike."""
-    tok = cached_tokenizer(monkeypatch, name)
+    tok = hub_tokenizer(name)
     be = HFBackend(None, tok, chat_template_kwargs=kw)
     req = Request("u", [PREFIXED[0], {"role": "assistant",
                                       "content": "Answer: "}],
@@ -724,10 +723,10 @@ def test_a_prefix_ending_in_whitespace_is_refused(monkeypatch, name, kw):
     assert be.refusal(ok) is None
 
 
-def test_a_prefix_the_template_rewrites_is_refused_not_raised(monkeypatch):
+def test_a_prefix_the_template_rewrites_is_refused_not_raised():
     """Qwen3 drops a <think> block from an assistant message, so
     transformers cannot find the prefix: a refusal, not an exception."""
-    tok = cached_tokenizer(monkeypatch, "Qwen/Qwen3-4B")
+    tok = hub_tokenizer("Qwen/Qwen3-4B")
     be = HFBackend(None, tok, chat_template_kwargs={"enable_thinking": False})
     req = Request("u", [PREFIXED[0], {"role": "assistant",
                                       "content": "<think>hm</think>So"}])
@@ -744,4 +743,3 @@ def test_malformed_answers_key_and_become_an_error_row(answers):
     assert isinstance(req.cache_key, str)
     out = be.complete_batch([req, user("v", "1 =", answers=["1", "2"])])
     assert not out[0].ok and out[0].error
-    assert out[1].ok

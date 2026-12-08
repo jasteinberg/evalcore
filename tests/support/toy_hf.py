@@ -182,15 +182,17 @@ def unpadded_logp(model: torch.nn.Module, tok, prompt: str, text: str) -> float:
                for t in range(len(p_ids), len(ids)))
 
 
-def cached_tokenizer(monkeypatch, name: str):
-    """A Hugging Face tokenizer from the local cache only, or skip."""
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+def hub_tokenizer(name: str):
+    """A Hugging Face tokenizer, from the local cache or downloaded from the
+    Hub; skip where it cannot be had (a gated repository without a token,
+    or no network and not cached).  On CI this downloads every ungated
+    family's tokenizer and skips the gated ones."""
     import pytest
     transformers = pytest.importorskip("transformers")
     try:
         return transformers.AutoTokenizer.from_pretrained(name)
-    except OSError:
-        pytest.skip(f"{name} tokenizer not cached")
+    except OSError as e:
+        pytest.skip(f"{name} tokenizer unavailable: {str(e).splitlines()[0]}")
 
 
 def tiny_qwen(vocab: int, n_layers: int, width: int) -> torch.nn.Module:

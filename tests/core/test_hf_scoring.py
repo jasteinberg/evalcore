@@ -23,7 +23,7 @@ from support.toy_hf import (  # noqa: E402
     KeepLM,
     SwallowLM,
     ToyLM,
-    cached_tokenizer,
+    hub_tokenizer,
     next_logp,
 )
 
@@ -93,10 +93,10 @@ def test_an_empty_prompt_is_refused():
     assert not r.ok and "non-empty prompt" in r.error
 
 
-def test_pythia_tokenizer_boundary(monkeypatch):
+def test_pythia_tokenizer_boundary():
     """The real convention on the real tokenizer, if it is cached locally:
     answers with a leading space pass, a mid-word split is refused."""
-    tok = cached_tokenizer(monkeypatch, "EleutherAI/pythia-70m")
+    tok = hub_tokenizer("EleutherAI/pythia-70m")
     be = HFBackend(None, tok, device="cpu")
     ids, n_prompt = be._target_ids(req("u", "12 + 34 =", " 1046"))
     assert [tok.decode([i]) for i in ids[n_prompt:]] == [" 10", "46"]
