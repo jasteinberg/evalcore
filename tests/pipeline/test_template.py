@@ -58,7 +58,7 @@ def test_every_template_class_is_its_factorys_schema(defaults):
                    for k, v in fields.items()}
             assert got == expect, f"{kind} {name} ({cls.__name__})"
             checked += 1
-    assert checked == 6
+    assert checked == 7
 
 
 def test_template_classes_are_keyword_only_and_have_real_annotations(defaults):
@@ -91,3 +91,17 @@ def test_the_template_config_resolves_to_the_dict_it_stands_for(tmp_path):
     expect = {k: v for k, v in json_route.items() if k != "out"}
     expect["task"]["path"] = "tasks.jsonl"
     assert r.config == expect
+
+
+def test_the_vllm_template_states_an_unpinned_revision(defaults):
+    """revision=None is written as null and reaches the factory, which
+    requires the key; left REQUIRED, the template is refused by name."""
+    from evalcore.workspace import to_dict
+    vllm = defaults["backends"].VLLM
+    spec = to_dict(vllm(base_url="http://x:8000", revision=None,
+                        prompt_answers=True))
+    assert spec["revision"] is None
+    be = REGISTRIES["backend"].build(spec)
+    assert be.revision is None and be.prompt_answers
+    with pytest.raises(ConfigError, match="revision is REQUIRED"):
+        to_dict(vllm(base_url="http://x:8000"))

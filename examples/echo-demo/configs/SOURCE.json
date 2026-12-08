@@ -5,7 +5,7 @@
     "config.py": "7cd36fdf13048a465df4963c72a11de0d6a6ff0ea91ee6a33ddd5cb1ee3e5a64",
     "defaults/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "defaults/analyses.py": "c3cc32d25cbee5419b402c9fc8bf54d695deed3ce10cd551760a30b2753cf5e4",
-    "defaults/backends.py": "a6c0cc770154f9a302a62beb2c3e58aedaf8bf75c0ac7f86eee55a6274f64733",
+    "defaults/backends.py": "366c162858b8bac8eaf437f46df3bf34beb0107b56987f2f4535a5951ce890bd",
     "defaults/tasks.py": "b6ab42cc3529b8da47a01da9bfc9e0aa13cb19f3af224ecb06dd5b7da8595d4a"
   },
   "template": "evalcore"

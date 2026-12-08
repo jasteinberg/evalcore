@@ -1211,10 +1211,13 @@ gitignored, and `ws run --link` rebuilds them from the store.
 `configs()` returns `{name: config}`. A config is what `from_config` reads,
 without `"out"`: the store entry decides where a run writes. Components are
 the classes in `configs/defaults/` (`FileTask`, `Arithmetic`, `Echo`,
-`HTTP`, `HF`, `Summary`, each with its factory's defaults, pinned against
-`registry.schema` by a test) or plain `{"type": ...}` dicts for any other
-registered component. A field left `REQUIRED` is refused by its dotted
-path, for example `example.task.path is REQUIRED`. Every config is built
+`HTTP`, `VLLM`, `HF`, `Summary`, each with its factory's defaults, pinned
+against `registry.schema` by a test) or plain `{"type": ...}` dicts for any
+other registered component. A field left `REQUIRED` is refused by its dotted
+path, for example `example.task.path is REQUIRED`. A field set to `None` is
+left out of the config, so the factory's default applies. `VLLM.revision`
+is the exception. It is required, and `None` is written as `null`, which
+states that the weights are fixed by their path. Every config is built
 through `from_config`, so the Python route and the JSON route give the same
 resolved config. It is written with sorted keys and indent 2 to
 `resolved_configs/<name>-<hash8>/config.json`, where `hash8` is the first

@@ -19,6 +19,7 @@ import pytest
 from evalcore import from_config
 from evalcore.registry import ConfigError
 from evalcore.workspace import (
+    NONE_IS_SET,
     REQUIRED,
     build,
     canonical_json,
@@ -63,6 +64,25 @@ def test_to_dict_is_the_hand_written_dict():
 def test_none_field_is_an_absent_key():
     assert "latency" not in to_dict(Backend())
     assert "extra" not in to_dict(Cfg(task={}))
+
+
+@dataclass(kw_only=True)
+class Served:
+    type: str = "served"
+    revision: str | None = field(default=REQUIRED, metadata=NONE_IS_SET)
+
+
+def test_a_none_is_set_field_writes_null_and_reads_back():
+    assert to_dict(Served(revision=None)) == {"type": "served",
+                                               "revision": None}
+    assert to_dict(Served(revision="abc")) == {"type": "served",
+                                                "revision": "abc"}
+    assert from_dict(Served, {"type": "served", "revision": None}) == \
+        Served(revision=None)
+    with pytest.raises(ConfigError, match="revision is REQUIRED"):
+        to_dict(Served())
+    with pytest.raises(ConfigError, match="NoneType"):
+        to_dict(Cfg(task={"p": None}))
 
 
 @pytest.mark.parametrize("obj,msg", [

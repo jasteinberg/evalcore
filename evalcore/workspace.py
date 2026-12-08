@@ -78,7 +78,7 @@ from .core.spec import digest
 from .pipeline import Experiment
 from .registry import ConfigError
 
-__all__ = ["REQUIRED", "Resolved", "build", "canonical_json",
+__all__ = ["NONE_IS_SET", "REQUIRED", "Resolved", "build", "canonical_json",
            "current_configs", "experiment_configs",
            "from_dict", "resolve", "resolve_experiment", "to_dict",
            "write_resolved"]
@@ -99,13 +99,21 @@ class _Required:
 
 REQUIRED: Any = _Required()
 
+# Field metadata for a template field whose None is a value the factory
+# reads, not an absent optional key: `to_dict` writes it as null.  The vllm
+# backend's `revision` is one (None states that the weights are fixed by
+# their path, and the key is required).
+#     revision: str | None = field(default=REQUIRED, metadata=NONE_IS_SET)
+NONE_IS_SET: Mapping[str, Any] = {"none_is_set": True}
+
 
 # ---- object <-> dict -----------------------------------------------------
 
 def to_dict(obj: Any, where: str = "") -> Any:
     """A config object as plain JSON data.  A dataclass becomes a dict of
     its fields, and a field whose value is None is left out (an optional key
-    that is absent).  Lists, tuples and dicts are converted item by item.
+    that is absent), unless its metadata is NONE_IS_SET, which writes it as
+    null.  Lists, tuples and dicts are converted item by item.
     A field still REQUIRED, a dict key that is not a string, and any value
     that is not str/int/float/bool are refused by their dotted path."""
     here = where or "config"
@@ -117,6 +125,8 @@ def to_dict(obj: Any, where: str = "") -> Any:
             v = getattr(obj, f.name)
             if v is not None:
                 out[f.name] = to_dict(v, f"{where}.{f.name}" if where else f.name)
+            elif f.metadata.get("none_is_set"):
+                out[f.name] = None
         return out
     if isinstance(obj, (list, tuple)):
         return [to_dict(v, f"{here}[{i}]") for i, v in enumerate(obj)]
