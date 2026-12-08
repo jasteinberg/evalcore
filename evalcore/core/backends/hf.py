@@ -61,6 +61,11 @@ def _length_groups(rows: Sequence[_Row]) -> list[list[_Row]]:
             for j in range(0, len(lengths), CHOICE_LENGTHS)]
 
 
+class FormRefused(Fatal):
+    """One answer form refused by a check of that form alone
+    (`HFBackend._form_ids`)."""
+
+
 class HFBackend(Backend):
     """Local HuggingFace forward passes, genuinely batched.
 
@@ -824,15 +829,8 @@ class HFBackend(Backend):
         prompt, p_ids = self._prompt(req)
         if not p_ids:
             raise Fatal("an answers read needs a non-empty prompt")
-        seqs = []
         names = flat_forms(answer_forms(req.answers or ()))
-        for a in names:
-            seq = self._continuation_ids(prompt, p_ids, a, "answer")
-            back = "".join(self._pieces(p_ids, seq))
-            if back != a:
-                raise Fatal(f"answer {a!r} tokenises to {seq}, which decodes "
-                            f"back as {back!r}")
-            seqs.append(seq)
+        seqs = [self._form_ids(prompt, p_ids, a) for a in names]
         for i, s in enumerate(seqs):
             for j, u in enumerate(seqs):
                 if i != j and len(s) < len(u) and u[:len(s)] == s:
@@ -840,6 +838,63 @@ class HFBackend(Backend):
                                 f"of answer {names[j]!r} {u}: P({names[i]!r}) "
                                 f"would include P({names[j]!r})")
         return p_ids, seqs
+
+    def _form_ids(self, prompt: str, p_ids: Sequence[int], form: str
+                  ) -> list[int]:
+        """The token ids of one answer form after the prompt, or
+        FormRefused: off a token boundary (`_continuation_ids`), or ids that
+        do not decode back to the form in context (`_pieces`).  The checks
+        of one form alone, for the read (`_answer_ids`) and for
+        `boundary_forms`."""
+        try:
+            seq = self._continuation_ids(prompt, p_ids, form, "answer")
+        except Fatal as e:
+            raise FormRefused(str(e)) from e
+        back = "".join(self._pieces(p_ids, seq))
+        if back != form:
+            raise FormRefused(f"answer {form!r} tokenises to {seq}, which "
+                              f"decodes back as {back!r}")
+        return seq
+
+    def boundary_forms(self, req: Request) -> list[tuple[str, ...]]:
+        """`req.answers` as classes (`answer_forms`), each kept to the forms
+        the answers read accepts after `req`'s rendered prompt: those that
+        begin on a token boundary and decode back to their text
+        (`_form_ids`).  Pass the result as Request.answers in place of
+        `req.answers`: the request's key then names exactly the forms read.
+
+        After "Answer:" a bare "A" can merge with the colon (Qwen2.5,
+        Qwen3, Llama 3) while " A" begins on a boundary.  A request holding
+        both forms is refused whole by the read, and this returns the class
+        (" A",).  A form is dropped only for these per-form checks.  The
+        check across forms (none a proper prefix of another) is left to the
+        read, since it depends on the forms kept.
+
+        Raises Fatal when `req` is refused (`refusal`), has no answers, or
+        renders to an empty prompt, and when a class keeps no form, naming
+        why each of its forms was dropped."""
+        if req.answers is None:
+            raise Fatal("boundary_forms needs a request with answers")
+        bad = self.refusal(req)
+        if bad is not None:
+            raise Fatal(bad)
+        prompt, p_ids = self._prompt(req)
+        if not p_ids:
+            raise Fatal("an answers read needs a non-empty prompt")
+        kept: list[tuple[str, ...]] = []
+        for cls in answer_forms(req.answers):
+            ok, why = [], []
+            for f in cls:
+                try:
+                    self._form_ids(prompt, p_ids, f)
+                    ok.append(f)
+                except FormRefused as e:
+                    why.append(str(e))
+            if not ok:
+                raise Fatal(f"no form of answer {list(cls)} is read after "
+                            f"this prompt: " + "; ".join(why))
+            kept.append(tuple(ok))
+        return kept
 
     def _pieces(self, p_ids: Sequence[int], seq: Sequence[int]) -> list[str]:
         """The text each token of `seq` adds after the prompt `p_ids`:

@@ -744,3 +744,53 @@ def test_malformed_answers_key_and_become_an_error_row(answers):
     out = be.complete_batch([req, user("v", "1 =", answers=["1", "2"])])
     assert not out[0].ok and out[0].error
     assert out[1].ok
+
+
+# --- boundary_forms ----------------------------------------------------------
+# CharTok(("ab",)): "a" then "b" merge into one token, so after a prompt
+# ending in "a" the form "b" is off a token boundary and " b" is not.
+
+def test_boundary_forms_keeps_the_forms_the_read_accepts():
+    be, _ = _backend()
+    req = user("u", "xa", answers=[("b", " b"), ("c", " c"), "d"])
+    assert be.boundary_forms(req) == [(" b",), ("c", " c"), ("d",)]
+
+
+def test_a_read_of_the_kept_forms_equals_the_read_of_those_forms():
+    """The request holding "b" is refused whole; the kept forms read as
+    the same forms written by hand."""
+    be, _ = _backend()
+    whole = user("u", "xa", answers=[("b", " b"), ("c", " c")])
+    assert "token boundary" in be.complete_batch([whole])[0].error
+    kept = user("u", "xa", answers=be.boundary_forms(whole))
+    by_hand = user("u", "xa", answers=[(" b",), ("c", " c")])
+    a, b = be.complete_batch([kept, by_hand])
+    assert a.ok and b.ok and kept.cache_key == by_hand.cache_key
+    assert a.meta["answer_logp"] == b.meta["answer_logp"]
+
+
+def test_a_class_with_no_form_left_is_refused_naming_why():
+    be, _ = _backend()
+    with pytest.raises(Fatal, match=r"no form of answer \['b'\].*token boundary"):
+        be.boundary_forms(user("u", "xa", answers=["b", "c"]))
+
+
+def test_boundary_forms_refuses_what_the_read_refuses():
+    be, _ = _backend()
+    with pytest.raises(Fatal, match="answers"):
+        be.boundary_forms(user("u", "xa"))
+    with pytest.raises(Fatal, match="combined with target"):
+        be.boundary_forms(user("u", "xa", answers=["c", "d"], target=" c"))
+
+
+def test_boundary_forms_after_answer_colon_on_qwen():
+    """Qwen2.5's own tokenizer, read directly: after the open prefix
+    "Answer:" the bare letter joins the colon in one token (":A" is in its
+    vocabulary), so only " A" and " B" are kept."""
+    tok = hub_tokenizer("Qwen/Qwen2.5-0.5B-Instruct")
+    assert len(tok.encode(":A", add_special_tokens=False)) == 1
+    be = HFBackend(None, tok, device="cpu")
+    req = Request("u", [{"role": "user", "content": "Pick A or B."},
+                        {"role": "assistant", "content": "Answer:"}],
+                  answers=[("A", " A"), ("B", " B")])
+    assert be.boundary_forms(req) == [(" A",), (" B",)]
