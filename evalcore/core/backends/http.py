@@ -665,7 +665,16 @@ class VLLMBackend(HTTPBackend):
 
     `prompt_answers=True` reads `Request.answers` exactly, from prompt log
     probabilities (`_prompt_answers_call`), in place of the partial top-k
-    read of `answer_top_k`; the two are exclusive."""
+    read of `answer_top_k`; the two are exclusive.
+
+    Measured on vLLM 0.11.0, CPU build (macOS arm64), Qwen2.5-0.5B-Instruct
+    in float32, 8 Dec 2026: the prompt log probabilities agree with a
+    direct transformers forward to 1.1e-4.  With prefix caching on (the
+    default), the generated token's values do not: identical requests gave
+    log P(" B") = -0.83, then -1.28, against -0.75 from the forward.  With
+    --no-enable-prefix-caching they agreed exactly and repeated.  The
+    `answer_top_k` read and the log probabilities of generated text use
+    those values, so on such a server they need prefix caching off."""
 
     name = "vllm"
 

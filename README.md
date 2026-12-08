@@ -235,8 +235,8 @@ task:
   log_qa(n_traces=50, fmt='log', n_spans=20, max_depth=3, ..., seed=0, p_error=0.15, p_retry=0.6)
   search_qa(n_towns=20, seed=0, k=3)
 backend:
-  http(flavour, default_params=None, base_url=None, timeout=120.0)
-  vllm(base_url, revision, default_params=None, timeout=120.0)
+  http(flavour, default_params=None, base_url=None, timeout=120.0, answer_top_k=None)
+  vllm(base_url, revision, default_params=None, timeout=120.0, answer_top_k=None, prompt_answers=False, open_prefix_check='all')
 ```
 
 #### Building components from specs
@@ -406,7 +406,7 @@ statuses and statistics, is the same for all of them.
 | graded generation | `messages`, sampling `params` | `HTTPBackend`, `HFBackend(generate=True)`, `FunctionBackend` | `text`, token counts (`out_tokens` is the billed output, thinking included), `truncated` | a grader (`make_score`), `summarize`, `paired_bootstrap` for two conditions |
 | teacher-forced scoring | `target`: the continuation to score | `HFBackend` | per target token `logp` and `argmax_ok`, plus `sum_logp` and `em_tf` | `tasks.graders.score_teacher_forced`, `axis_curves` along a model axis |
 | candidate scoring | `candidates`: token ids, prompt as text or `input_ids` | `HFBackend` | `cand_logp` over the full vocabulary, `cand_mass`, `leakage`, `top1_id` | your own `score`, `value_curves` along a swept setting |
-| forced choice over answers | `answers`: the allowed replies as text, of any length in tokens, each a string or a class of forms read as one answer (`leading_space_forms`: "4" and " 4"), prompt as `messages` | `HFBackend` (every answer read); `HTTPBackend("openai")`, `VLLMBackend` with `answer_top_k=k` (one-token answers in the first token's top k) | `answer_logp` (log P(the reply begins with a), full softmax, not renormalised), `answer_mass`, `answer_leakage`, `answer_law` = P(a)/`answer_mass` (None when an answer is unread), `answer_complete`, `answer_ids`, `answer_tokens`; with classes `answer_form_logp` per form | `answer_mass` beside every law; `sampled_answer_law` for the law from sampled replies on any model |
+| forced choice over answers | `answers`: the allowed replies as text, of any length in tokens, each a string or a class of forms read as one answer (`leading_space_forms`: "4" and " 4"; `wrapped_forms`: also "**4" and " **4"), prompt as `messages` | `HFBackend` and `VLLMBackend(prompt_answers=True)` (every answer read); `HTTPBackend("openai")`, `VLLMBackend` with `answer_top_k=k` (one-token answers in the first token's top k) | `answer_logp` (log P(the reply begins with a), full softmax, not renormalised), `answer_mass`, `answer_leakage`, `answer_law` = P(a)/`answer_mass` (None when an answer is unread), `answer_complete`, `answer_ids`, `answer_tokens`; with classes `answer_form_logp` per form | `answer_mass` beside every law; `sampled_answer_law` for the law from sampled replies on any model |
 | activation capture | any of the above | `HFBackend(probe=...)` | what the probe's `collect` returns. Arrays go to an `.npz` sidecar named in `meta_arrays` | `load_arrays` |
 | interventions (patching, steering) | any of the above | `HFBackend(probe=...)` whose hook returns a replacement output | as above | one backend per setting: the probe's identity names it |
 | many prompts sharing a prefix | any `HFBackend` request | `HFBackend(prefix_cache=True, prefix_slots=K)` | `n_prefix_reused`, `prefix_slot` | outputs equal to a full forward, within float tolerance |
@@ -428,6 +428,41 @@ Across all of them:
 
 `examples/probe_example.py` and `examples/agent_example.py` run two of
 these end to end with nothing to download.
+
+### Forced choice: forms, prefixes, probes and vLLM
+
+- **Forms on a token boundary.** A form is read only when it begins on a
+  token boundary after the rendered prompt and its tokens decode back to
+  its text. After "Answer:" the bare "A" fails on Qwen2.5 and Llama 3,
+  because ":A" is a single token there. `HFBackend.boundary_forms(req)`
+  returns the classes kept to the forms the read accepts, together with
+  each dropped form and the reason it was dropped. It drops forms by
+  position, the same in every class. Dropping only the refused forms
+  would let some answers keep a way of writing them that others lose,
+  and the law would then favour those answers.
+- **An answer prefix.** Messages that end in an assistant message are
+  rendered with that message left open, so the reply continues it. This
+  holds on `HFBackend` and on `VLLMBackend`, and the request key records
+  it. A prefix that ends in whitespace or is empty is refused, because
+  chat templates render it differently by model family. The space
+  belongs to the answer's forms instead. `open_prefix_check="answers"`
+  limits this refusal to answers reads, so plain generation may continue
+  any prefix. The default `"all"` refuses it on every request.
+- **Probes.** An answers read on `HFBackend(probe=...)` runs every
+  forward pass under the probe. A patch at the read position therefore
+  enters every token of every answer.
+- **The exact read on vLLM.** `VLLMBackend(prompt_answers=True)` reads
+  each answer from the server's prompt log probabilities. It applies the
+  same per-form checks as `HFBackend` on the server's tokenizer, and it
+  refuses a server started with a `--logprobs-mode` that returns logits.
+  On vLLM 0.11.0 (CPU build, Qwen2.5-0.5B-Instruct) it agreed with a
+  direct transformers forward to 1.1e-4. On that build, the generated
+  token's log probabilities, which `answer_top_k` uses, were correct only
+  with `--no-enable-prefix-caching`.
+- **In a config.** The `vllm` backend takes `prompt_answers`,
+  `answer_top_k` and `open_prefix_check`. The `hf` backend takes
+  `answer_top_k`, `chat_template_kwargs` and `open_prefix_check`. The
+  `http` backend takes `answer_top_k`.
 
 ## The harness loop
 
